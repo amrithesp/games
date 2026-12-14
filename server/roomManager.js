@@ -1,6 +1,7 @@
 // Rooms, lobby membership and the race rules (6-18 players, host-only start, no late joining).
 import { randomInt, randomUUID } from 'node:crypto';
-import { CARS, COLORS, MIN_PLAYERS, MAX_PLAYERS } from '../shared/cars.js';
+import { CARS, COLORS, MIN_PLAYERS, MAX_PLAYERS, COLLISION_MODES, DEFAULT_COLLISION, OBSTACLE_MODES, DEFAULT_OBSTACLES, WEATHER_MODES, DEFAULT_WEATHER, EMOTES } from '../shared/cars.js';
+import { DEFAULT_MAP, MAPS } from '../shared/track.js';
 import { Race } from './raceManager.js';
 import { database } from './database.js';
 
@@ -29,7 +30,8 @@ export class RoomManager {
 
   publicRoom(room) {
     return {
-      code: room.code, status: room.status, hostId: room.hostId, laps: room.laps, botsAllowed: ALLOW_BOTS,
+      code: room.code, status: room.status, hostId: room.hostId, laps: room.laps, map: room.map,
+      collision: room.collision, obstacles: room.obstacles, weather: room.weather, items: room.items, botsAllowed: ALLOW_BOTS,
       min: MIN_PLAYERS, max: MAX_PLAYERS,
       players: room.players.map(({ id, name, car, color, ready, bot, connected }) => ({ id, name, car, color, ready, bot, connected }))
     };
@@ -62,7 +64,7 @@ export class RoomManager {
     do code = Array.from({ length: 5 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
     while (this.rooms.has(code));
     const player = this.newPlayer(profile);
-    const room = { code, status: 'waiting', hostId: player.id, laps: 3, players: [player], race: null, results: null };
+    const room = { code, status: 'waiting', hostId: player.id, laps: 3, map: DEFAULT_MAP, collision: DEFAULT_COLLISION, obstacles: DEFAULT_OBSTACLES, weather: DEFAULT_WEATHER, items: true, players: [player], race: null, results: null };
     this.rooms.set(code, room);
     this.attach(socket, room, player);
     return this.session(room, player);
@@ -103,6 +105,11 @@ export class RoomManager {
     if (COLORS.includes(data?.color)) player.color = data.color;
     if (typeof data?.ready === 'boolean') player.ready = data.ready;
     if (room.hostId === player.id && [1, 2, 3, 5].includes(data?.laps)) room.laps = data.laps;
+    if (room.hostId === player.id && Object.hasOwn(MAPS, data?.map)) room.map = data.map;
+    if (room.hostId === player.id && COLLISION_MODES.includes(data?.collision)) room.collision = data.collision;
+    if (room.hostId === player.id && OBSTACLE_MODES.includes(data?.obstacles)) room.obstacles = data.obstacles;
+    if (room.hostId === player.id && WEATHER_MODES.includes(data?.weather)) room.weather = data.weather;
+    if (room.hostId === player.id && typeof data?.items === 'boolean') room.items = data.items;
     this.broadcast(room);
     return { success: true };
   }
@@ -126,8 +133,9 @@ export class RoomManager {
       while (room.players.length < target) {
         const used = new Set(room.players.map(p => p.name));
         const name = BOT_NAMES.map(n => `${n} (bot)`).find(n => !used.has(n)) || `Bot ${room.players.length}`;
+        const carKeys = Object.keys(CARS);
         room.players.push(this.newPlayer({
-          car: Object.keys(CARS)[randomInt(4)], color: COLORS[randomInt(COLORS.length)]
+          car: carKeys[randomInt(carKeys.length)], color: COLORS[randomInt(COLORS.length)]
         }, { name, bot: true, ready: true }));
       }
     }
@@ -148,9 +156,17 @@ export class RoomManager {
     room.results = null;
     room.race = new Race(room.players, room.laps,
       (event, payload) => this.io.to(room.code).emit(event, payload),
-      results => this.finish(room, results));
+      results => this.finish(room, results),
+      room.map,
+      room.collision,
+      room.obstacles,
+      room.items);
     this.broadcast(room);
-    this.io.to(room.code).emit('raceStarting', { laps: room.laps, grid: room.players.map(p => p.id), first: room.race.snapshot() });
+    this.io.to(room.code).emit('raceStarting', {
+      laps: room.laps, map: room.map, collision: room.collision, obstacles: room.obstacles,
+      weather: room.weather, items: room.items,
+      grid: room.players.map(p => p.id), first: room.race.snapshot()
+    });
     room.race.start();
     return { success: true };
   }
@@ -161,7 +177,17 @@ export class RoomManager {
     room.race = null;
     for (const r of results) {
       if (r.bot || r.totalMs === null) continue;
-      try { database.save({ ...r, room: room.code }); } catch (err) { console.error('Could not save record:', err.message); }
+      try {
+        database.save({ ...r, room: room.code, map: room.map });
+        const xpRes = database.awardRace(r.name, {
+          won: r.position === 1,
+          podium: r.position <= 3,
+          clean: r.crashes === 0,
+          gifts: r.gifts || 0
+        });
+        const player = room.players.find(p => p.id === r.id);
+        if (player?.socketId) this.io.to(player.socketId).emit('xpUpdate', xpRes);
+      } catch (err) { console.error('Could not save record:', err.message); }
     }
     this.broadcast(room);
     this.io.to(room.code).emit('results', results);
@@ -181,6 +207,30 @@ export class RoomManager {
   input(socket, msg) {
     const { room, player } = this.context(socket);
     room?.race?.pushInput(player.id, msg);
+  }
+
+  resetCar(socket) {
+    const { room, player } = this.context(socket);
+    if (!room?.race) return fail('Not in a race');
+    return { success: room.race.requestReset(player.id) };
+  }
+
+  useItem(socket) {
+    const { room, player } = this.context(socket);
+    if (!room?.race) return fail('Not in a race');
+    return { success: room.race.useItem(player.id) };
+  }
+
+  emote(socket, idx) {
+    const { room, player } = this.context(socket);
+    if (!room) return fail('Not in a room');
+    const i = Number(idx);
+    if (!Number.isInteger(i) || i < 0 || i >= EMOTES.length) return fail('Invalid emote');
+    const now = Date.now();
+    if (now - (player.lastEmoteAt || 0) < 2500) return fail('Slow down');
+    player.lastEmoteAt = now;
+    this.io.to(room.code).emit('emote', { id: player.id, idx: i, text: EMOTES[i] });
+    return { success: true };
   }
 
   passHost(room) {

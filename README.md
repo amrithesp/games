@@ -1,6 +1,6 @@
 # Christmas Grand Prix
 
-A browser 3D snow-racing game for 6 to 18 online players.
+A browser 3D snow-racing game for 6 to 18 online players, with three circuits, road obstacles, item power-ups, physics collisions, and a Santa Podium finish ceremony.
 
 ## Play on Windows
 1. Install **Node.js LTS** from https://nodejs.org (once).
@@ -16,45 +16,52 @@ Or in PowerShell, inside this folder:
 (Mac / Linux use the same two commands.) A "SQLite is an experimental feature" warning is harmless.
 
 ## Try it alone
-Play multiplayer, Create room, **Add practice bots**, Start race.
+Play multiplayer, Create room, choose a circuit, **Add practice bots**, Start race.
 
-## Play with friends on the same Wi-Fi
-The server window prints a `Same Wi-Fi:` address such as `http://192.168.1.20:3000`.
-Friends open that address, then enter your room code. If Windows asks about the firewall, allow Node.js
-on private networks.
+## Circuits (3 maps)
+The host selects the circuit in the waiting lobby:
+- **Snowy Village** (Easy / Balanced): Cosy night village with glowing cottages, fairy-light garlands, and a giant Christmas tree landmark.
+- **Alpine Ice Pass** (Medium / Hard): Mountain road with sweeping curves, two tight hairpins, low-grip **ice patches**, aurora sky, frozen lake, and heavier snowfall.
+- **North Pole Factory** (Fast / Technical): Wide fast straight, technical S-bend chicane, candy-cane arches, giant gift boxes, and glowing elf workshops at dusk.
 
-## Play over the internet
-`localhost` only works on your own computer, so the game must be hosted. With Render:
-1. Put this folder in a GitHub repository.
-2. On https://render.com choose New, Web Service, and select the repository.
-3. Build command `npm install --omit=dev`, start command `npm start`.
-4. Share the https address Render gives you.
+Fastest-lap records and player XP / achievements (`First Race`, `First Win`, `Podium Finish`, `No Crashes`, `Gift Collector`) are saved per player in `data/`.
 
-Check Render's current plans. Free services may sleep when idle and do not keep saved records.
-Any VPS with Node 22 also works.
+## Vehicles (8 cars)
+- **Red Sleigh GT**: Balanced all-rounder.
+- **Comet**: High top speed, wider turns.
+- **Elf Sprint**: Quick off the line, light frame.
+- **Blizzard 4x4**: Heavyweight, wins snow & bumps.
+- **Reindeer Rocket**: Highest top speed, wide turns, light frame.
+- **Gingerbread Buggy**: Great grip and acceleration, modest top speed.
+- **Snowmobile Express**: No off-road deep-snow penalty, slightly slower on road.
+- **Santa's Monster Sled**: Heavy tank that wins bumps and shrugs off road obstacles.
 
 ## Controls
-W / S or Up / Down: accelerate and brake. A / D or Left / Right: steer. C: camera.
-Phones get on-screen buttons.
+- **W / Up**: accelerate
+- **S / Down**: brake and reverse
+- **A / D** or **Left / Right**: steer (hold a sharp turn at speed to charge **Drift Boost**, release to boost!)
+- **Space**: use held power-up item (`Candy Rocket`, `Snowball`, `Santa's Shield`, `Jingle Boost`)
+- **C**: cycle camera angle
+- **R**: reset to last checkpoint (when stuck or going the wrong way for > 4s)
+- **F3**: toggle network/render debug overlay (FPS, ping, snapshot Hz, packet bytes, server tick ms, draw calls)
+- Phones get on-screen touch buttons including an **Item** button.
 
-## Rules (enforced by the server)
-- Minimum 6, maximum 18 racers. Only the host starts. Nobody joins mid-race.
-- The server runs the car physics and decides laps, finish times and rankings.
-  Browsers send only steering and throttle.
-- After the winner finishes, others have 40 seconds.
-- A dropped player keeps their seat for 30 seconds.
+## Lobby Options & Extras
+- **Collisions**: `Full`, `Light`, or `Off` (2-second ghost mode at race start and after track resets).
+- **Obstacles**: `Few`, `Many`, or `Off` (`Snow pile`, `Gift box`, `Ice patch`, `Snowman`, `Candy cones`).
+- **Weather**: `Default`, `Light snow`, `Blizzard`, or `Aurora night`.
+- **Items**: On / Off toggle for random Item Boxes and Boost Pads.
+- **Santa Podium Ceremony**: Animated 3rd -> 2nd -> 1st trophy & gift reveal with fireworks, confetti, **Save photo**, and **Skip** button, plus Spectator camera for finished racers and quick chat emotes (`Merry Christmas!`, `GG!`, `Oops!`).
+
+## Render / Network Optimization
+- WebSocket-only transport (`transports: ['websocket']`, `perMessageDeflate: false`) with `/health` cold-start probe, `"Waking up the server…"` banner, ping indicator, and quantized ~1 KB 20 Hz snapshots.
+- Zero-allocation server race loop (`< 0.3 ms` average tick with 18 cars) and pooled HUD/Three.js instanced rendering.
 
 ## Settings for the server owner
-Environment variables: `PORT` (3000), `ALLOW_BOTS=0` to require real players, `DATA_DIR` for records.
+Environment variables: `PORT` (3000), `ALLOW_BOTS=0` to require real players, `DATA_DIR` for records/XP, `RECONNECT_MS` (30000).
 
-## Folders
-- `client/` screens and 3D graphics (Three.js)
-- `server/` rooms, race rules, records
-- `shared/` track, car specs and physics used by both sides
-- `test/` automated rules and 18-player race check: `npm install` then `npm test`
+## Testing
+Run the full automated suite (track geometry validation, collision & stress tests, feature/item/podium tests, 150 ms latency + 3% packet-loss race, and 18-player 3-map races):
 
-## How this differs from the original plan
-- One server serves the game and multiplayer, so there is no separate Vite step.
-- A small custom arcade physics replaces Rapier, so server and browser share the same code.
-- Graphics are stylised low-poly 3D generated in code, not photo-realistic models.
-- Players are identified by name only; there are no accounts or passwords.
+    npm install
+    npm test

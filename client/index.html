@@ -6,7 +6,12 @@
   <title>Christmas Grand Prix</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="css/style.css">
-  <script type="importmap">{ "imports": { "three": "/vendor/three/three.module.js" } }</script>
+  <script type="importmap">{
+    "imports": {
+      "three": "/vendor/three/three.module.js",
+      "three/addons/": "/vendor/three/addons/"
+    }
+  }</script>
 </head>
 <body>
   <canvas id="game"></canvas>
@@ -21,6 +26,7 @@
       <button data-go="garage">Garage</button>
       <button data-go="how">How to play</button>
       <button data-go="settings">Settings</button>
+      <div id="xpBadge"></div>
       <div id="records"></div>
     </div>
   </section>
@@ -45,8 +51,16 @@
         <button id="invite">Copy invite link</button>
       </div>
       <ol id="slots"></ol>
+      <div class="map-section">
+        <div class="sub">Circuit</div>
+        <div id="mapPicker" class="map-grid"></div>
+      </div>
       <div class="row">
         <label class="inline">Laps <select id="laps"><option>1</option><option>2</option><option>3</option><option>5</option></select></label>
+        <label class="inline">Collisions <select id="collisionMode"><option value="full">Full</option><option value="light">Light</option><option value="off">Off</option></select></label>
+        <label class="inline">Obstacles <select id="obstacleMode"><option value="few">Few</option><option value="many">Many</option><option value="off">Off</option></select></label>
+        <label class="inline">Weather <select id="weatherMode"><option value="auto">Default</option><option value="light">Light snow</option><option value="blizzard">Blizzard</option><option value="aurora">Aurora night</option></select></label>
+        <label class="inline check"><input type="checkbox" id="itemsOn" checked> Items</label>
         <button id="addBots">Add practice bots</button>
         <button id="removeBots">Remove bots</button>
       </div>
@@ -89,28 +103,78 @@
   <section id="settings" class="screen">
     <div class="panel">
       <h2>Settings</h2>
-      <label class="check"><input type="checkbox" id="sound"> Sound</label>
+      <label>Graphics quality
+        <select id="quality">
+          <option value="auto">Auto (45 FPS target)</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="postfx"> Post-processing (bloom &amp; vignette)</label>
       <label class="check"><input type="checkbox" id="snow"> Falling snow</label>
-      <label class="check"><input type="checkbox" id="shadows"> Shadows (turn off on slow devices)</label>
+      <label class="check"><input type="checkbox" id="shadows"> Shadows</label>
+      <label class="check"><input type="checkbox" id="reduceMotion"> Reduce motion (disable camera shake)</label>
+      <hr class="sep">
+      <label class="check"><input type="checkbox" id="sound"> Sound enabled</label>
+      <label class="slider"><span>Master volume <b id="valMaster">80%</b></span><input type="range" id="volMaster" min="0" max="100"></label>
+      <label class="slider"><span>Engine <b id="valEngine">75%</b></span><input type="range" id="volEngine" min="0" max="100"></label>
+      <label class="slider"><span>Effects <b id="valEffects">85%</b></span><input type="range" id="volEffects" min="0" max="100"></label>
+      <label class="slider"><span>Music <b id="valMusic">35%</b></span><input type="range" id="volMusic" min="0" max="100"></label>
       <button class="ghost" data-go="menu">Back</button>
     </div>
   </section>
 
   <section id="race" class="screen hud">
+    <canvas id="speedLines"></canvas>
     <div class="hudbox" id="status">
+      <div id="mapBadge" class="sub"></div>
       <div>Position <strong id="position">-</strong></div>
       <div>Lap <strong id="lap">-</strong></div>
       <div>Time <strong id="timer">0:00.0</strong></div>
+      <div class="sub">Ping <span id="pingBadge">-</span></div>
     </div>
     <div class="hudbox" id="board"><ol id="standings"></ol></div>
-    <div class="hudbox" id="speed"><strong id="kmh">0</strong> km/h</div>
+    <div class="hudbox" id="speed">
+      <div class="speed-row"><strong id="kmh">0</strong> <span>km/h</span> <span id="gearBadge">G1</span></div>
+      <div class="rpm-bar"><i id="rpmFill"></i></div>
+      <div class="drift-bar"><i id="driftFill"></i></div>
+    </div>
+    <button id="itemSlot" class="hudbox" hidden><span id="itemIcon">🎁</span> <span id="itemName">-</span> <kbd>Space</kbd></button>
+    <div id="emoteBar">
+      <button data-emote="0" type="button">🎄 Merry Christmas!</button>
+      <button data-emote="1" type="button">🏁 GG!</button>
+      <button data-emote="2" type="button">😅 Oops!</button>
+    </div>
+    <div id="spectateBar" class="hudbox" hidden>
+      <button id="specPrev" type="button">◀</button>
+      <span id="specName">Spectating</span>
+      <button id="specNext" type="button">▶</button>
+    </div>
     <canvas id="map" width="180" height="180"></canvas>
     <div id="countdown"></div>
     <div id="notice"></div>
+    <div id="wrongWay" hidden>WRONG WAY!</div>
+    <div id="iceBadge" hidden>ICE PATCH</div>
+    <div id="shieldBadge" hidden>SANTA'S SHIELD</div>
+    <div id="slowBadge" hidden>SLOWED!</div>
+    <div id="bumpBadge" hidden>BUMP!</div>
+    <button id="resetBtn" hidden>Reset to track (R)</button>
     <button id="quit" class="ghost">Quit race</button>
     <div id="touch">
       <div><button data-key="left" aria-label="Steer left">◀</button><button data-key="right" aria-label="Steer right">▶</button></div>
-      <div><button data-key="brake">Brake</button><button data-key="gas">Go</button></div>
+      <div><button data-key="brake">Brake</button><button data-key="item" id="touchItem">Item</button><button data-key="gas">Go</button></div>
+    </div>
+  </section>
+
+  <section id="podium" class="screen hud">
+    <div id="podiumTop">
+      <div id="podiumTitle">Santa's Finish Ceremony</div>
+      <div id="podiumSub"></div>
+    </div>
+    <div id="podiumBar">
+      <button id="podiumPhoto">📷 Save photo</button>
+      <button id="podiumSkip" class="primary">Skip to results →</button>
     </div>
   </section>
 
@@ -127,6 +191,13 @@
   </section>
 
   <div id="toast" role="status"></div>
+  <div id="wakeBanner" hidden>Waking up the server… (Render free servers take a few seconds)</div>
+  <pre id="debugOverlay" hidden></pre>
+  <div id="errorBanner" hidden>
+    <strong>Something went wrong</strong>
+    <span id="errorText"></span>
+    <button id="errorReload" class="primary">Reload</button>
+  </div>
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

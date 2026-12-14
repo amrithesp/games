@@ -11,11 +11,28 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const app = express();
 app.use(express.static(join(root, 'client')));
 app.use('/shared', express.static(join(root, 'shared')));
+app.use('/vendor/three/addons', express.static(join(root, 'node_modules', 'three', 'examples', 'jsm')));
 app.use('/vendor/three', express.static(join(root, 'node_modules', 'three', 'build')));
-app.get('/api/records', (req, res) => res.json(database.bestLaps()));
+app.get('/health', (req, res) => {
+  res.json({ ok: true, uptime: Math.round(process.uptime()), rooms: rooms.rooms.size });
+});
+app.get('/api/records', (req, res) => {
+  try { res.json(database.bestLaps(req.query.map)); }
+  catch (err) { console.error('/api/records', err); res.status(500).json([]); }
+});
+app.get('/api/profile', (req, res) => {
+  try { res.json(database.getProfile(req.query.name)); }
+  catch (err) { console.error('/api/profile', err); res.status(500).json({ xp: 0, level: 1, achievements: [] }); }
+});
 
 const server = http.createServer(app);
-const io = new Server(server, { maxHttpBufferSize: 4096 });
+const io = new Server(server, {
+  maxHttpBufferSize: 4096,
+  transports: ['websocket'],
+  perMessageDeflate: false,
+  pingInterval: 10000,
+  pingTimeout: 10000
+});
 const rooms = new RoomManager(io);
 
 io.on('connection', socket => {
@@ -36,9 +53,13 @@ io.on('connection', socket => {
   on('removeBots', () => rooms.fillBots(socket, true));
   on('startRace', () => rooms.start(socket));
   on('playAgain', () => rooms.playAgain(socket));
+  on('resetCar', () => rooms.resetCar(socket));
+  on('useItem', () => rooms.useItem(socket));
+  on('emote', d => rooms.emote(socket, d));
   on('leaveRoom', () => { rooms.leave(socket); return { success: true }; });
-  socket.on('input', msg => rooms.input(socket, msg));
-  socket.on('disconnect', () => rooms.disconnect(socket));
+  socket.on('pingCheck', (ts, cb) => { if (typeof cb === 'function') cb(ts); });
+  socket.on('input', msg => { try { rooms.input(socket, msg); } catch (err) { console.error('input', err); } });
+  socket.on('disconnect', () => { try { rooms.disconnect(socket); } catch (err) { console.error('disconnect', err); } });
 });
 
 const PORT = Number(process.env.PORT || 3000);
