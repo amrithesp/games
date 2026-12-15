@@ -2,8 +2,21 @@ services:
   - type: web
     name: christmas-grand-prix
     runtime: node
+    # Pick the region closest to most players:
+    #   singapore (India / SE Asia), frankfurt (Europe), oregon or ohio (US)
+    region: singapore
+    # Free plan sleeps after inactivity and shares CPU (causes cold starts & lag spikes).
+    # Recommended for real multiplayer races: starter (always-on dedicated resources).
+    plan: starter
+    healthCheckPath: /health
     buildCommand: npm install --omit=dev
     startCommand: npm start
     envVars:
       - key: NODE_VERSION
         value: "22"
+      - key: NODE_ENV
+        value: "production"
+      - key: UV_THREADPOOL_SIZE
+        value: "4"
+      # Set STATS_SECRET in the Render dashboard to enable GET /stats?secret=...
+      # Set CORS_ORIGIN to your public https://...onrender.com URL if needed

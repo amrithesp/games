@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { io } from 'socket.io-client';
 import { MAPS, getTrack, pointAt } from '../shared/track.js';
+import { decodeSnapshot } from '../shared/snapshotCodec.js';
 
 const PORT = 3999;
 const data = mkdtempSync(join(tmpdir(), 'cgp-'));
@@ -26,9 +27,13 @@ const ask = (s, event, d = null) => new Promise(r => s.emit(event, d, r));
 const wait = (s, event) => new Promise(r => s.once(event, r));
 const ok = label => console.log('  PASS', label);
 
-function attachAutopilot(socket, getId, track, laneOffset) {
+function attachAutopilot(socket, getId, getGridIds, track, laneOffset) {
   let seq = 0;
-  const handler = snap => {
+  const handler = raw => {
+    const snap = (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw))
+      ? decodeSnapshot(raw, getGridIds())
+      : raw;
+    if (!snap) return;
     const id = getId();
     const c = snap.cars.find(row => row[0] === id);
     if (!c) return;
@@ -100,6 +105,8 @@ try {
   assert.ok((await ask(host, 'update', { laps: 1, map: 'village', collision: 'full', obstacles: 'many', items: true })).success);
   const counts = [];
   host.on('count', n => counts.push(n));
+  let grid1 = [];
+  host.on('raceStarting', d => { if (Array.isArray(d?.grid)) grid1 = d.grid; });
   const results1 = wait(players[17], 'results');
   const startReply = await ask(host, 'startRace');
   assert.ok(startReply.success);
@@ -112,7 +119,10 @@ try {
   assert.equal((await ask(host, 'update', { map: 'alpine' })).success, false);
   ok('map cannot change during a race');
 
-  const first = await wait(host, 'snapshot');
+  const firstRaw = await wait(host, 'snapshot');
+  const first = (firstRaw instanceof ArrayBuffer || ArrayBuffer.isView(firstRaw))
+    ? decodeSnapshot(firstRaw, grid1)
+    : firstRaw;
   assert.equal(first.cars.length, 18);
   ok('all clients receive the same snapshot');
 
@@ -128,7 +138,7 @@ try {
   ok('mid-race disconnect & reconnect works without freezing');
 
   const villageTrack = getTrack('village');
-  const unsubs = players.map((s, i) => attachAutopilot(s, () => ids.get(s), villageTrack, ((i % 5) - 2) * 2.2));
+  const unsubs = players.map((s, i) => attachAutopilot(s, () => ids.get(s), () => grid1, villageTrack, ((i % 5) - 2) * 2.2));
 
   const final1 = await results1;
   unsubs.forEach(fn => fn());
@@ -186,35 +196,41 @@ try {
   assert.equal(lobby2.room.players.filter(p => p.bot).length, 12);
   ok('6 humans + 12 bots room created');
 
-  for (const { mapId, collision, obstacles } of [
-    { mapId: 'alpine', collision: 'full', obstacles: 'many' },
-    { mapId: 'northpole', collision: 'full', obstacles: 'many' },
-    { mapId: 'village', collision: 'light', obstacles: 'few' },
-    { mapId: 'village', collision: 'off', obstacles: 'off' }
+  for (const { mapId, collision, obstacles, powers } of [
+    { mapId: 'alpine', collision: 'full', obstacles: 'many', powers: 'chaos' },
+    { mapId: 'northpole', collision: 'full', obstacles: 'many', powers: 'chaos' },
+    { mapId: 'village', collision: 'light', obstacles: 'few', powers: 'chaos' },
+    { mapId: 'village', collision: 'off', obstacles: 'off', powers: 'off' }
   ]) {
-    assert.ok((await ask(host2, 'update', { laps: 1, map: mapId, collision, obstacles, items: true })).success);
+    assert.ok((await ask(host2, 'update', { laps: 1, map: mapId, collision, obstacles, powers })).success);
     const track = getTrack(mapId);
     const resWait = wait(host2, 'results');
     const raceStartWait = wait(host2, 'raceStarting');
+    let maxProj = 0;
+    const onProj = list => { if (Array.isArray(list) && list.length > maxProj) maxProj = list.length; };
+    host2.on('projSync', onProj);
     assert.ok((await ask(host2, 'startRace')).success);
     const started = await raceStartWait;
+    const grid2 = Array.isArray(started.grid) ? started.grid : [];
     assert.equal(started.map, mapId);
     assert.equal(started.collision, collision);
+    assert.equal(started.powers, powers);
 
     // Also verify wrong-way driving across start line does NOT finish a lap!
     let revSeq = 0;
-    const revHandler = snap => {
-      if (snap.time < 0 || snap.time > 3000) return;
+    const revHandler = raw => {
+      const snap = (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) ? decodeSnapshot(raw, grid2) : raw;
+      if (!snap || snap.time < 0 || snap.time > 3000) return;
       humans2[5].emit('input', [++revSeq, -1, 0]);
     };
     humans2[5].on('snapshot', revHandler);
 
     const autoUnsubs = humans2.slice(0, 5).map((s, idx) =>
-      attachAutopilot(s, () => hIds.get(s), track, ((idx % 5) - 2) * 2.0));
+      attachAutopilot(s, () => hIds.get(s), () => grid2, track, ((idx % 5) - 2) * 2.0));
     // After 3.5s, let Human6 drive normally forward too
     setTimeout(() => {
       humans2[5].off('snapshot', revHandler);
-      autoUnsubs.push(attachAutopilot(humans2[5], () => hIds.get(humans2[5]), track, 0));
+      autoUnsubs.push(attachAutopilot(humans2[5], () => hIds.get(humans2[5]), () => grid2, track, 0));
     }, 3500);
 
     // Test mid-race disconnect and reconnect on Alpine using Human2's own token (no duplicate car)
@@ -227,11 +243,13 @@ try {
       assert.ok(rej.success);
       humans2[1] = h2Back;
       hIds.set(h2Back, reconnectId);
-      autoUnsubs.push(attachAutopilot(h2Back, () => hIds.get(h2Back), track, 0));
+      autoUnsubs.push(attachAutopilot(h2Back, () => hIds.get(h2Back), () => grid2, track, 0));
     }
 
     const final = await resWait;
+    host2.off('projSync', onProj);
     autoUnsubs.forEach(fn => fn());
+    assert.ok(maxProj <= 40, `projectile count ${maxProj} exceeded 40 on ${mapId}`);
 
     assert.equal(final.length, 18);
     if (reconnectId) {

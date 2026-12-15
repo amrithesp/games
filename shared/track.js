@@ -190,7 +190,9 @@ function buildTrack(def) {
     iceZones: def.iceZones || [],
     obstacles: [],
     boostPads: [],
+    powerBoxes: [],
     itemBoxes: [],
+    coins: [],
     theme: def.theme,
     control,
     pts,
@@ -225,14 +227,36 @@ function buildTrack(def) {
     track.boostPads.push({ id: i, d, lat, x: wp.x, z: wp.z, heading: wp.heading });
   }
 
-  // Item box rows (3 rows across the lap, 3 boxes abreast per row)
-  for (let row = 0; row < 3; row++) {
-    const d = Math.round(length * (0.22 + row * 0.28));
+  // Glowing power-up boxes: 8 rows x 3 boxes across the road (6 rows in Normal, all 8 in Chaos)
+  const boxStep = 1 / 8;
+  for (let row = 0; row < 8; row++) {
+    const d = Math.round(length * (0.09 + row * boxStep * 0.86));
+    const tier = row % 4 === 3 ? 'chaos' : 'normal'; // 6 normal rows + 2 extra chaos rows = 8 total
     for (let k = -1; k <= 1; k++) {
-      const lat = k * 4.2;
+      const lat = Number((k * (hw * 0.52)).toFixed(2));
       const wp = pointAt(track, d, lat);
-      track.itemBoxes.push({ id: row * 3 + (k + 1), d, lat, x: wp.x, z: wp.z, heading: wp.heading });
+      track.powerBoxes.push({
+        id: row * 3 + (k + 1),
+        row,
+        tier,
+        distance: d,
+        d,
+        lateral: lat,
+        lat,
+        x: wp.x,
+        z: wp.z,
+        heading: wp.heading
+      });
     }
+  }
+  track.itemBoxes = track.powerBoxes;
+
+  // Floating candy coins: 16 coins placed along racing arcs for combo speed bonus
+  for (let i = 0; i < 16; i++) {
+    const d = Math.round(length * (0.06 + (i / 16) * 0.88));
+    const lat = Number((Math.sin(i * 1.15) * (hw * 0.45)).toFixed(2));
+    const wp = pointAt(track, d, lat);
+    track.coins.push({ id: i, distance: d, d, lateral: lat, lat, x: wp.x, z: wp.z });
   }
 
   return track;

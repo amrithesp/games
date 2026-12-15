@@ -99,9 +99,17 @@ label.slider input[type=range] { width:100%; padding:0; accent-color:var(--gold)
 #podiumBar { position:absolute; bottom:20px; left:50%; transform:translateX(-50%); display:flex; gap:10px; pointer-events:auto; }
 .drift-bar { height:4px; border-radius:99px; background:rgba(255,255,255,.1); overflow:hidden; margin-top:4px; }
 .drift-bar i { display:block; height:100%; width:0%; background:linear-gradient(90deg, #38bdf8, #f472b6, #ffd166); }
-#itemSlot { position:absolute; bottom:12px; right:14px; display:flex; align-items:center; gap:7px; font-size:13px; font-weight:700; border:1px solid var(--gold); cursor:pointer; pointer-events:auto; }
+#itemSlot { position:absolute; bottom:12px; right:14px; display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; border:1px solid var(--gold); cursor:pointer; pointer-events:auto; transition:transform .12s; }
+#itemSlot.rolling { border-color:#38bdf8; box-shadow:0 0 18px rgba(56,189,248,.45); transform:scale(1.05); }
 #itemSlot[hidden] { display:none; }
 #itemSlot kbd { font-size:10px; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,.15); }
+#blindOverlay { position:fixed; inset:0; background:#fff; opacity:0; pointer-events:none; transition:opacity .25s ease-out; z-index:4; }
+#lockMarker { position:fixed; top:0; left:0; transform:translate(-50%,-100%); background:rgba(14,165,233,.9); border:2px solid #e0f2fe; color:#fff; font-size:11px; font-weight:800; padding:2px 8px; border-radius:999px; pointer-events:none; z-index:3; box-shadow:0 0 12px rgba(56,189,248,.75); }
+#warnArrow { position:absolute; bottom:94px; left:50%; transform:translateX(-50%); background:rgba(220,38,38,.92); border:1px solid #ffd166; color:#fff; font-size:12px; font-weight:800; padding:4px 12px; border-radius:999px; pointer-events:none; animation:pulseWarn .35s infinite alternate; }
+#powerBanner { position:absolute; top:120px; left:50%; transform:translateX(-50%); background:rgba(12,22,44,.88); border:1px solid var(--gold); color:var(--gold); font-size:14px; font-weight:800; padding:4px 14px; border-radius:999px; pointer-events:none; }
+#powerTutorial { position:absolute; bottom:72px; left:50%; transform:translateX(-50%); background:rgba(12,22,44,.86); border:1px solid var(--line); color:var(--ink); font-size:12px; padding:5px 12px; border-radius:999px; pointer-events:none; white-space:nowrap; }
+#coinBadge.combo { color:#ffd166; font-weight:700; }
+#touchRear { width:56px !important; height:56px !important; font-size:12px; }
 #shieldBadge { position:absolute; bottom:84px; left:50%; transform:translateX(-50%); background:rgba(34,197,94,.24); border:1px solid #4ade80; color:#dcfce7; font-size:11px; font-weight:800; padding:3px 10px; border-radius:999px; letter-spacing:.08em; }
 #emoteBar { position:absolute; left:172px; bottom:14px; display:flex; gap:5px; pointer-events:auto; }
 #emoteBar button { font-size:11px; padding:5px 8px; background:var(--panel); }
@@ -116,6 +124,12 @@ label.slider input[type=range] { width:100%; padding:0; accent-color:var(--gold)
 #errorBanner[hidden] { display:none; }
 #wakeBanner { position:fixed; top:14px; left:50%; transform:translateX(-50%); z-index:98; background:rgba(27,43,82,.95); border:1px solid var(--gold); color:var(--gold); padding:8px 16px; border-radius:10px; font-size:13px; font-weight:600; box-shadow:0 6px 24px rgba(0,0,0,.45); }
 #wakeBanner[hidden] { display:none; }
+#slowNetBanner { position:fixed; top:50px; left:50%; transform:translateX(-50%); z-index:97; background:rgba(127,29,29,.92); border:1px solid #fca5a5; color:#fee2e2; padding:6px 14px; border-radius:10px; font-size:12px; font-weight:600; pointer-events:none; }
+#slowNetBanner[hidden] { display:none; }
+#pingBadge { font-weight:700; padding:1px 6px; border-radius:999px; font-size:11px; }
+#pingBadge.ping-good { color:#4ade80; background:rgba(74,222,128,.14); }
+#pingBadge.ping-mid { color:#ffd166; background:rgba(255,209,102,.16); }
+#pingBadge.ping-bad { color:#f87171; background:rgba(248,113,113,.2); }
 #debugOverlay { position:fixed; bottom:176px; left:10px; z-index:95; background:rgba(8,14,30,.82); border:1px solid var(--line); color:#93c5fd; font:12px/1.4 ui-monospace, monospace; padding:8px 12px; border-radius:8px; pointer-events:none; white-space:pre; }
 #debugOverlay[hidden] { display:none; }
 @keyframes pulseWarn { from { transform:translateX(-50%) scale(1); } to { transform:translateX(-50%) scale(1.06); } }

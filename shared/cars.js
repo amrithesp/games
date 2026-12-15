@@ -23,5 +23,8 @@ export const DEFAULT_OBSTACLES = 'few';
 export const WEATHER_MODES = ['auto', 'light', 'blizzard', 'aurora'];
 export const DEFAULT_WEATHER = 'auto';
 
-export const ITEMS = ['rocket', 'snowball', 'shield', 'jingle'];
+import { POWER_IDS, POWER_MODES, DEFAULT_POWERS } from './powers.js';
+
+export { POWER_MODES, DEFAULT_POWERS };
+export const ITEMS = POWER_IDS;
 export const EMOTES = ['Merry Christmas!', 'GG!', 'Oops!'];

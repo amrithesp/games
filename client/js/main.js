@@ -7,18 +7,20 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { VignetteShader } from 'three/addons/shaders/VignetteShader.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import '/socket.io/socket.io.js';
-import { CARS, COLORS, MAX_PLAYERS, ITEMS, DEFAULT_COLLISION, DEFAULT_OBSTACLES, DEFAULT_WEATHER } from '/shared/cars.js';
+import { CARS, COLORS, MAX_PLAYERS, DEFAULT_COLLISION, DEFAULT_OBSTACLES, DEFAULT_WEATHER } from '/shared/cars.js';
+import { POWER_LIST, POWER_IDS, POWER_BY_ID, POWERS, DEFAULT_POWERS } from '/shared/powers.js';
 import { MAPS, DEFAULT_MAP, getTrack, pointAt, nearestGlobal } from '/shared/track.js';
-import { stepCar, createState, checkObstacles, checkBoostPads, checkItemBoxes, OBSTACLES, isOnIce, DT } from '/shared/physics.js';
+import { stepCar, createState, checkObstacles, checkBoostPads, checkPowerBoxes, checkCoins, OBSTACLES, isOnIce, DT } from '/shared/physics.js';
 import { buildWorld } from './world.js';
 import { createCar, disposeCar } from './car.js';
 import { buildPodiumData } from '/shared/podiumData.js';
 import { startPodiumCeremony } from './podium.js';
-import { initControls, readInput, clearInput } from './controls.js';
+import { initControls, readInput, clearInput, isRearHeld } from './controls.js';
+import { createNet, reconcilePlayer, sampleRemoteCar } from './net.js';
 import {
   unlockAudio, setSound, getAudioConfig, setAudioConfig,
   engineSound, updateOpponentAudio, collisionSound, setScrapeSound, obstacleSound,
-  boostSound, itemPickupSound, itemUseSound,
+  boostSound, itemPickupSound, itemUseSound, rouletteTick, coinSound, powerHitSound,
   beep, lapChime, finishFanfare, uiClick
 } from './audio.js';
 
@@ -62,30 +64,65 @@ const settings = {
   ...store(localStorage, 'cgp-settings')
 };
 
-const socket = window.io({
-  transports: ['websocket'],
-  reconnection: true,
-  reconnectionDelay: 1000,
-  reconnectionDelayMax: 8000
-});
 let screen = 'menu', room = null, myId = null, race = null, garageReturn = 'menu';
+let debugOn = false, lowBandwidth = false;
 
 // Cold-start /health probe & wake-up notice (helpful on Render free instances)
-let wakeTimer = setTimeout(() => { if (!socket.connected) $('wakeBanner').hidden = false; }, 1200);
-fetch('/health').then(r => { if (r.ok && socket.connected) $('wakeBanner').hidden = true; }).catch(() => {});
+let wakeTimer = setTimeout(() => { if (!net?.socket?.connected) $('wakeBanner').hidden = false; }, 1200);
+fetch('/health').then(r => { if (r.ok && net?.socket?.connected) $('wakeBanner').hidden = true; }).catch(() => {});
 
-let pingMs = 0, snapCount = 0, snapHz = 0, lastSnapBytes = 0, serverTickMs = 0, debugOn = false;
+const net = createNet({
+  onConnect: () => {
+    clearTimeout(wakeTimer);
+    $('wakeBanner').hidden = true;
+    const session = store(sessionStorage, 'cgp-session');
+    if (!session) {
+      const invited = new URLSearchParams(location.search).get('room');
+      if (invited && screen === 'menu') { $('code').value = invited; show('multiplayer'); }
+      return;
+    }
+    net.socket.emit('rejoin', session, r => {
+      if (!r.success) {
+        store(sessionStorage, 'cgp-session', null);
+        if (room) { room = null; stopPodium(); endRaceScene(); show('menu'); toast('That room has closed'); }
+        return;
+      }
+      enter(r);
+      if (r.room.status === 'waiting') { endRaceScene(); show('lobby'); }
+      else if (r.room.status === 'results') showResults(r.results);
+      else if (!race) {
+        beginRace(r.room.laps, r.grid || r.room.players.map(p => p.id), null, r.room.map, r.room.obstacles, r.room.weather, r.room.powers ?? r.room.items, r.serverGoAt);
+        $('countdown').textContent = '';
+      }
+    });
+  },
+  onDisconnect: () => {
+    toast('Connection lost, reconnecting…');
+    clearTimeout(wakeTimer);
+    wakeTimer = setTimeout(() => { if (!net.socket.connected) $('wakeBanner').hidden = false; }, 1500);
+  },
+  onWakeChange: showWake => {
+    if (!showWake) { clearTimeout(wakeTimer); $('wakeBanner').hidden = true; }
+  },
+  onSlowNet: isSlow => {
+    lowBandwidth = isSlow;
+    $('slowNetBanner').hidden = !isSlow;
+    if (isSlow) toast('Slow connection: low-bandwidth mode enabled');
+    applySettings();
+  }
+});
+const socket = net.socket;
+
 setInterval(() => {
   if (!socket.connected) return;
-  const t0 = performance.now();
-  socket.timeout(4000).emit('pingCheck', t0, err => {
-    if (!err) {
-      pingMs = Math.round(performance.now() - t0);
-      const badge = $('pingBadge');
-      if (badge) badge.textContent = `${pingMs} ms`;
-    }
-  });
-}, 2000);
+  const st = net.getStats();
+  const badge = $('pingBadge');
+  if (badge) {
+    badge.textContent = `${st.rtt} ms`;
+    badge.className = st.rtt < 60 ? 'ping-good' : st.rtt < 120 ? 'ping-mid' : 'ping-bad';
+  }
+}, 1000);
+
 addEventListener('keydown', e => {
   if (e.code === 'F3') {
     e.preventDefault();
@@ -280,7 +317,7 @@ function applySettings() {
   renderer.shadowMap.enabled = settings.shadows && effectiveQuality !== 'low';
   world.moon.castShadow = renderer.shadowMap.enabled;
   world.setSnowVisible(settings.snow);
-  world.setQuality(effectiveQuality);
+  world.setQuality(lowBandwidth ? 'low' : effectiveQuality);
   bloomPass.enabled = usePostFX();
   vignettePass.enabled = usePostFX();
   fxaaPass.enabled = usePostFX() && effectiveQuality === 'high';
@@ -366,8 +403,20 @@ $('laps').onchange = () => ask('update', { laps: Number($('laps').value) });
 $('collisionMode').onchange = () => ask('update', { collision: $('collisionMode').value });
 $('obstacleMode').onchange = () => ask('update', { obstacles: $('obstacleMode').value });
 $('weatherMode').onchange = () => ask('update', { weather: $('weatherMode').value });
-$('itemsOn').onchange = () => ask('update', { items: $('itemsOn').checked });
-$('itemSlot').onclick = () => { if (race?.myItem) ask('useItem'); };
+$('powersMode').onchange = () => ask('update', { powers: $('powersMode').value });
+function triggerPower(rear = false) {
+  if (!race || race.finished || !race.myPower) return;
+  const pow = race.myPower;
+  const meta = POWER_BY_ID[pow];
+  const useRear = Boolean(rear && meta?.rear);
+  ask('useItem', { rear: useRear });
+  // Instant local feedback while server authoritative spawn arrives
+  itemUseSound(pow);
+  if (pow === 'boost') race.bannerText = '⚡ Reindeer Boost!';
+  else if (pow === 'shield') race.bannerText = "🛡️ Santa's Shield!";
+  if (pow === 'boost' || pow === 'shield') race.bannerUntil = performance.now() + 1400;
+}
+$('itemSlot').onclick = () => triggerPower(isRearHeld());
 document.querySelectorAll('#emoteBar button').forEach(b => {
   b.onclick = () => { if (room) ask('emote', Number(b.dataset.emote)); };
 });
@@ -446,8 +495,8 @@ function renderLobby() {
   $('obstacleMode').disabled = !host;
   $('weatherMode').value = room.weather || DEFAULT_WEATHER;
   $('weatherMode').disabled = !host;
-  $('itemsOn').checked = room.items !== false;
-  $('itemsOn').disabled = !host;
+  $('powersMode').value = room.powers || (room.items === false ? 'off' : DEFAULT_POWERS);
+  $('powersMode').disabled = !host;
   renderMapPicker(host);
   $('addBots').hidden = !host || !room.botsAllowed;
   $('removeBots').hidden = !host || !room.players.some(p => p.bot);
@@ -469,42 +518,18 @@ socket.on('room', next => {
   if (was !== 'waiting' && room.status === 'waiting') { stopPodium(); endRaceScene(); show('lobby'); }
 });
 
-socket.on('connect', () => {
-  clearTimeout(wakeTimer);
-  $('wakeBanner').hidden = true;
-  const session = store(sessionStorage, 'cgp-session');
-  if (!session) {
-    const invited = new URLSearchParams(location.search).get('room');
-    if (invited && screen === 'menu') { $('code').value = invited; show('multiplayer'); }
-    return;
-  }
-  socket.emit('rejoin', session, r => {
-    if (!r.success) {
-      store(sessionStorage, 'cgp-session', null);
-      if (room) { room = null; endRaceScene(); show('menu'); toast('That room has closed'); }
-      return;
-    }
-    enter(r);
-    if (r.room.status === 'waiting') { endRaceScene(); show('lobby'); }
-    else if (r.room.status === 'results') showResults(r.results);
-    else if (!race) { beginRace(r.room.laps, r.room.players.map(p => p.id), null, r.room.map, r.room.obstacles, r.room.weather, r.room.items); $('countdown').textContent = ''; }
-  });
-});
-socket.on('disconnect', () => {
-  toast('Connection lost, reconnecting…');
-  clearTimeout(wakeTimer);
-  wakeTimer = setTimeout(() => { if (!socket.connected) $('wakeBanner').hidden = false; }, 1500);
-});
-
 // ---------------------------------------------------------------- race
-function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAULT_OBSTACLES, weatherMode = DEFAULT_WEATHER, itemsEnabled = true) {
+function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAULT_OBSTACLES, weatherMode = DEFAULT_WEATHER, powerMode = DEFAULT_POWERS, serverGoAt = null) {
   endRaceScene();
   clearInput();
+  net.resetStats();
+  net.resetInputSender();
   rebuildWorld(mapId);
+  const resolvedPowerMode = (powerMode === false || powerMode === 'off') ? 'off' : (powerMode === 'chaos' ? 'chaos' : 'normal');
   world.setStartLight(null);
   world.setObstacleMode(obstacleMode);
   world.setWeather(weatherMode);
-  world.setItemsEnabled(itemsEnabled !== false);
+  world.setPowerMode(resolvedPowerMode);
   if (showcase) showcase.visible = false;
   const savedGhost = store(localStorage, `cgp-ghost-${mapId}`);
   let ghostMesh = null;
@@ -515,12 +540,16 @@ function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAUL
   }
   race = {
     track: currentTrack,
+    grid,
     laps,
     obstacleMode,
     weatherMode,
-    itemsEnabled: itemsEnabled !== false,
+    powerMode: resolvedPowerMode,
+    itemsEnabled: resolvedPowerMode !== 'off',
+    serverGoAt: serverGoAt || (net.clock.serverNow() + 4000),
     obsRespawn: new Map(),
     boxRespawn: new Map(),
+    coinRespawn: new Map(),
     cars: new Map(),
     time: -4000,
     endsIn: null,
@@ -536,7 +565,14 @@ function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAUL
     slowed: false,
     boosting: false,
     shielded: false,
-    myItem: null,
+    frozen: false,
+    stunned: false,
+    blinded: false,
+    myPower: null,
+    rouletteTimer: null,
+    rouletteUntil: 0,
+    rouletteIndex: 0,
+    coinCount: 0,
     spectateId: myId,
     myLap: 1,
     lapStartMs: 0,
@@ -553,7 +589,9 @@ function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAUL
     corrH: 0,
     scrape: 0,
     bumpUntil: 0,
-    slowUntil: 0
+    slowUntil: 0,
+    bannerText: '',
+    bannerUntil: 0
   };
   grid.forEach((id, slot) => {
     const p = room.players.find(p => p.id === id);
@@ -582,7 +620,21 @@ function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAUL
   $('slowBadge').hidden = true;
   $('bumpBadge').hidden = true;
   $('itemSlot').hidden = true;
+  $('itemSlot').classList.remove('rolling');
+  $('lockMarker').hidden = true;
+  $('warnArrow').hidden = true;
+  $('powerBanner').hidden = true;
+  $('blindOverlay').style.opacity = '0';
+  $('coinBadge').hidden = !race.itemsEnabled;
+  $('coinNum').textContent = '0';
   $('spectateBar').hidden = true;
+  if (race.itemsEnabled && !store(localStorage, 'cgp-power-hint')) {
+    $('powerTutorial').hidden = false;
+    store(localStorage, 'cgp-power-hint', 1);
+    setTimeout(() => { $('powerTutorial').hidden = true; }, 7500);
+  } else {
+    $('powerTutorial').hidden = true;
+  }
   show('race');
   if (first) onSnapshot(first);
   camera.userData.snap = true;
@@ -590,6 +642,7 @@ function beginRace(laps, grid, first, mapId = DEFAULT_MAP, obstacleMode = DEFAUL
 
 function endRaceScene() {
   if (race) {
+    if (race.rouletteTimer) { clearInterval(race.rouletteTimer); race.rouletteTimer = null; }
     for (const car of race.cars.values()) {
       scene.remove(car.mesh);
       disposeCar(car.mesh);
@@ -599,6 +652,7 @@ function endRaceScene() {
       disposeCar(race.ghostMesh);
     }
   }
+  world?.clearPowerEntities?.();
   race = null;
   $('labels').replaceChildren();
   $('wrongWay').hidden = true;
@@ -608,6 +662,13 @@ function endRaceScene() {
   $('slowBadge').hidden = true;
   $('bumpBadge').hidden = true;
   $('itemSlot').hidden = true;
+  $('itemSlot').classList.remove('rolling');
+  $('lockMarker').hidden = true;
+  $('warnArrow').hidden = true;
+  $('powerBanner').hidden = true;
+  $('powerTutorial').hidden = true;
+  $('blindOverlay').style.opacity = '0';
+  $('coinBadge').hidden = true;
   $('spectateBar').hidden = true;
   const sl = $('speedLines');
   if (sl) sl.style.opacity = '0';
@@ -616,7 +677,7 @@ function endRaceScene() {
   engineSound(null);
 }
 
-socket.on('raceStarting', data => beginRace(data.laps, data.grid, data.first, data.map, data.obstacles, data.weather, data.items));
+socket.on('raceStarting', data => beginRace(data.laps, data.grid, data.first, data.map, data.obstacles, data.weather, data.powers ?? data.items, data.serverGoAt));
 socket.on('count', n => {
   if (!race) return;
   const cd = $('countdown');
@@ -630,11 +691,10 @@ socket.on('count', n => {
 });
 
 let hudAt = 0;
-function onSnapshot(snap) {
+function onSnapshot(rawSnap) {
   if (!race) return;
-  snapCount++;
-  if (typeof snap.tickMs === 'number') serverTickMs = snap.tickMs;
-  if (debugOn) lastSnapBytes = JSON.stringify(snap).length;
+  const snap = net.decodeAndTrack(rawSnap, race.grid);
+  if (!snap) return;
   race.time = snap.time;
   race.endsIn = snap.endsIn;
   race.order = snap.cars;
@@ -644,10 +704,15 @@ function onSnapshot(snap) {
     if (!car) continue;
     car.mesh.visible = !gone;
     car.mesh.userData.setGhost?.(Boolean(flags & 8));
+    car.mesh.userData.setStatusFx?.({
+      shielded: Boolean(flags & 128),
+      frozen: Boolean(flags & 8192),
+      stunned: Boolean(flags & 16384)
+    });
     if (gone) car.label.style.display = 'none';
     if (id !== myId) {
       car.buffer.push({ at: now, x, z, h, v, steer });
-      if (car.buffer.length > 12) car.buffer.shift();
+      if (car.buffer.length > 16) car.buffer.shift();
       continue;
     }
     race.wrongWay = Boolean(flags & 1);
@@ -657,40 +722,15 @@ function onSnapshot(snap) {
     race.slowed = Boolean(flags & 32);
     race.boosting = Boolean(flags & 64);
     race.shielded = Boolean(flags & 128);
-    race.myItem = itemIdx > 0 ? ITEMS[itemIdx - 1] : null;
+    race.frozen = Boolean(flags & 8192);
+    race.stunned = Boolean(flags & 16384);
+    race.blinded = Boolean(flags & 32768);
+    race.myPower = itemIdx > 0 ? (POWER_IDS[itemIdx - 1] || null) : null;
     if (finishMs !== null && !race.finished) {
       race.finished = true;
       finishFanfare();
     }
-    const mine = race.mine;
-    const past = race.history.get(ack) || (race.time < 0 || race.finished || race.seq === 0 ? mine : null);
-    if (!past) continue;
-    const dx = x - past.x, dz = z - past.z;
-    const dh = Math.atan2(Math.sin(h - past.h), Math.cos(h - past.h)), dv = v - past.v;
-    const dvl = vl - (past.vl || 0);
-    const errDist = Math.hypot(dx, dz);
-    const far = errDist > 12;
-    if (far) {
-      Object.assign(mine, { x, z, h, v, vl, progress, steer });
-      mine.idx = nearestGlobal(race.track, x, z);
-      mine.along = 0;
-      race.corrX = 0; race.corrZ = 0; race.corrH = 0;
-      race.history.clear();
-    } else if (errDist > 0.03 || Math.abs(dh) > 0.01) {
-      // Smoothly blend position & heading corrections over ~120ms so bumps never rubber-band visibly
-      const prevVisX = mine.x + race.corrX;
-      const prevVisZ = mine.z + race.corrZ;
-      const prevVisH = mine.h + race.corrH;
-      const k = errDist > 1.8 ? 0.55 : 0.25;
-      for (const s of new Set([mine, ...race.history.values()])) {
-        s.x += dx * k; s.z += dz * k; s.h += dh * k; s.v += dv * k;
-        s.vl = (s.vl || 0) + dvl * k;
-      }
-      mine.progress += (progress - past.progress) * k;
-      race.corrX = prevVisX - mine.x;
-      race.corrZ = prevVisZ - mine.z;
-      race.corrH = Math.atan2(Math.sin(prevVisH - mine.h), Math.cos(prevVisH - mine.h));
-    }
+    reconcilePlayer(race, [x, z, h, v, steer, progress, finishMs, vl], ack);
   }
 }
 socket.on('snapshot', onSnapshot);
@@ -737,29 +777,138 @@ socket.on('obsHit', list => {
   }
 });
 
-socket.on('boxHit', list => {
+function startRoulette(finalPower) {
+  if (!race) return;
+  if (race.rouletteTimer) clearInterval(race.rouletteTimer);
+  const slot = $('itemSlot');
+  slot.hidden = false;
+  slot.classList.add('rolling');
+  race.rouletteUntil = performance.now() + 980;
+  let step = 0;
+  race.rouletteTimer = setInterval(() => {
+    if (!race) { clearInterval(race.rouletteTimer); return; }
+    if (performance.now() >= race.rouletteUntil) {
+      clearInterval(race.rouletteTimer);
+      race.rouletteTimer = null;
+      slot.classList.remove('rolling');
+      const meta = POWER_BY_ID[finalPower];
+      if (meta) {
+        $('itemIcon').textContent = meta.icon;
+        $('itemName').textContent = meta.name;
+      }
+      rouletteTick(true);
+      return;
+    }
+    const p = POWER_LIST[step++ % POWER_LIST.length];
+    $('itemIcon').textContent = p.icon;
+    $('itemName').textContent = p.name;
+    rouletteTick(false);
+  }, 85);
+}
+
+socket.on('powerGot', list => {
   if (!race || !Array.isArray(list)) return;
   for (const b of list) {
-    world.onBoxHit(b.id, 8000);
+    const respawnMs = b.respawnMs || POWERS.boxRespawnMs;
+    world.onBoxHit(b.id, respawnMs);
     if (b.carId === myId) {
-      race.boxRespawn.set(b.id, race.time + 8000);
-      itemPickupSound();
+      race.boxRespawn.set(b.id, race.time + respawnMs);
+      if (b.power) {
+        race.myPower = b.power;
+        itemPickupSound();
+        startRoulette(b.power);
+      } else if (typeof b.coin === 'number') {
+        race.coinCount = b.coin;
+        coinSound();
+      }
     }
   }
 });
 
-socket.on('itemEvent', list => {
-  if (!race || !Array.isArray(list)) return;
-  for (const ev of list) {
-    world.spawnImpact(ev.x, ev.z, 14, true);
-    if (ev.from === myId || ev.to === myId) {
-      itemUseSound(ev.item);
-      if (ev.to === myId && ev.from !== myId && !ev.blocked) {
-        if (!settings.reduceMotion) race.shake = Math.max(race.shake, 0.45);
-        toast(ev.item === 'rocket' ? 'Hit by Candy Rocket!' : 'Hit by Snowball!');
-      }
+socket.on('coinGot', ev => {
+  if (!race || !ev) return;
+  world.onCoinHit(ev.id, ev.respawnMs || POWERS.coinRespawnMs);
+  if (ev.carId === myId) {
+    race.coinCount = ev.coins;
+    coinSound();
+    if (ev.coins >= POWERS.coinTarget) {
+      race.bannerText = '🍬 10 Coins! +Speed Combo!';
+      race.bannerUntil = performance.now() + 2000;
     }
   }
+});
+
+socket.on('powerUsed', ev => {
+  if (!race || !ev) return;
+  if (ev.power === 'blizzard') world.spawnBlizzardWave(ev.x, ev.z);
+  else if (ev.power === 'teleport') world.spawnTeleportBurst(ev.x, ev.z);
+  if (ev.id !== myId) {
+    itemUseSound(ev.power, { x: ev.x, z: ev.z });
+  }
+});
+
+socket.on('powerHit', ev => {
+  if (!race || !ev) return;
+  if (ev.kind === 'teleport') world.spawnTeleportBurst(ev.x, ev.z);
+  else world.spawnImpact(ev.x, ev.z, 18, ev.kind === 'rocket' || ev.kind === 'bomb');
+  race.cars.get(ev.id)?.mesh.userData.onHit?.(0.8);
+
+  if (ev.id === myId) {
+    powerHitSound(ev.kind, false);
+    if (!settings.reduceMotion) race.shake = Math.max(race.shake, 0.55);
+    const labels = {
+      rocket: '🚀 Hit by Candy Rocket!',
+      snowflake: '❄️ Frozen!',
+      snowballs: '☃️ Hit by Snowball!',
+      cocoa: '☕ Slipped on Cocoa!',
+      bomb: '💣 Jingle Bomb Blast!',
+      blizzard: '🌨️ Frozen by Blizzard!',
+      bells: '🔔 Dazzled by Sleigh Bells!',
+      teleport: '✨ Swapped by Magic Teleport!'
+    };
+    race.bannerText = labels[ev.kind] || 'Hit!';
+    race.bannerUntil = performance.now() + 1600;
+    if (ev.kind !== 'bells' && ev.kind !== 'teleport') race.slowUntil = performance.now() + 1200;
+  } else {
+    powerHitSound(ev.kind, false, { x: ev.x, z: ev.z });
+    if (ev.by === myId) {
+      race.bannerText = `🎯 Direct Hit (${POWER_BY_ID[ev.kind]?.name || ev.kind})!`;
+      race.bannerUntil = performance.now() + 1300;
+    }
+  }
+});
+
+socket.on('shieldPop', ev => {
+  if (!race || !ev) return;
+  world.spawnImpact(ev.x, ev.z, 14, true);
+  if (ev.id === myId) {
+    powerHitSound(ev.kind, true);
+    race.bannerText = "🛡️ Santa's Shield absorbed attack!";
+    race.bannerUntil = performance.now() + 1500;
+  } else {
+    powerHitSound(ev.kind, true, { x: ev.x, z: ev.z });
+  }
+});
+
+socket.on('projSpawn', p => {
+  if (!race || !Array.isArray(p)) return;
+  world.spawnProjectile(p[0], p[1], p[2], p[3], p[4], p[5]);
+});
+socket.on('projSync', list => {
+  if (!race || !Array.isArray(list)) return;
+  world.syncProjectiles(list);
+});
+socket.on('projRemove', ev => {
+  if (!race || !ev) return;
+  world.removeProjectile(ev.id, ev.x, ev.z, ev.reason);
+});
+socket.on('hazardSpawn', hz => {
+  if (!race || !hz) return;
+  world.spawnHazard(hz.id, hz.kind, hz.x, hz.z);
+});
+socket.on('hazardRemove', ev => {
+  if (!race || !ev) return;
+  world.removeHazard(ev.id, ev.kind, ev.x, ev.z);
 });
 
 socket.on('emote', ({ id, text }) => {
@@ -786,25 +935,36 @@ function cycleSpectate(dir) {
 }
 
 function predict(dt) {
-  race.acc = Math.min(0.25, race.acc + dt);
+  race.acc = Math.min(0.12, race.acc + dt);
+  const nowMs = performance.now();
   let lastInput = readInput();
+  // Synced race clock helps keep start GO smooth regardless of snapshot arrival jitter
+  const syncedTime = net.clock.hasSync && race.serverGoAt
+    ? Math.max(race.time, net.clock.serverNow() - race.serverGoAt)
+    : race.time;
+
   while (race.acc >= DT) {
     race.acc -= DT;
     lastInput = readInput();
-    socket.volatile.emit('input', [++race.seq, lastInput.t, lastInput.s]);
-    if (race.time >= 0 && !race.finished && race.mine) {
-      stepCar(race.track, race.mine, lastInput, race.spec, DT, race.time);
-      const localObs = checkObstacles(race.track, race.mine, race.spec, race.time, race.obstacleMode, race.obsRespawn);
+    const seq = ++race.seq;
+    net.sendInput(seq, lastInput.t, lastInput.s, nowMs);
+    if (syncedTime >= 0 && !race.finished && race.mine) {
+      const simTime = Math.max(0, syncedTime);
+      stepCar(race.track, race.mine, lastInput, race.spec, DT, simTime);
+      const localObs = checkObstacles(race.track, race.mine, race.spec, simTime, race.obstacleMode, race.obsRespawn);
       if (localObs) {
         obstacleSound(localObs.obs.type);
         if (!settings.reduceMotion && localObs.obs.type !== 'ice') race.shake = Math.max(race.shake, 0.32);
         if (localObs.obs.type !== 'ice' && !localObs.blocked) race.slowUntil = performance.now() + 950;
       }
-      if (checkBoostPads(race.track, race.mine, race.spec, race.time)) {
+      if (checkBoostPads(race.track, race.mine, race.spec, simTime)) {
         boostSound();
       }
-      if (race.itemsEnabled && !race.myItem) {
-        checkItemBoxes(race.track, race.mine, race.time, race.boxRespawn);
+      if (race.itemsEnabled && !race.myPower) {
+        checkPowerBoxes(race.track, race.mine, simTime, race.boxRespawn, race.powerMode);
+      }
+      if (race.itemsEnabled) {
+        checkCoins(race.track, race.mine, simTime, race.coinRespawn);
       }
       if (race.mine.wallHit >= 0.14) {
         const hit = Math.min(1, race.mine.wallHit);
@@ -816,8 +976,8 @@ function predict(dt) {
       if (race.mine.wallScrape > 0.08) {
         race.scrape = Math.max(race.scrape, race.mine.wallScrape);
       }
-      race.history.set(race.seq, { ...race.mine });
-      race.history.delete(race.seq - 180);
+      race.history.set(seq & 0xFFFF, { t: lastInput.t, s: lastInput.s, timeMs: simTime });
+      race.history.delete((seq - 180) & 0xFFFF);
     }
   }
   return lastInput;
@@ -825,11 +985,18 @@ function predict(dt) {
 
 document.addEventListener('visibilitychange', () => {
   clearInput();
-  if (document.hidden && race) socket.emit('input', [++race.seq, 0, 0]);
+  if (document.hidden) {
+    if (race) net.sendInput(++race.seq, 0, 0, performance.now(), true);
+  } else {
+    last = performance.now();
+    if (race) race.acc = 0;
+    net.syncClock();
+  }
 });
 
 function drawCars(dt, myInput) {
-  const now = performance.now() - 100;
+  const now = performance.now();
+  const interpDelayMs = net.getInterpDelayMs();
   const nearby = [];
   const mine = race.mine;
 
@@ -884,21 +1051,15 @@ function drawCars(dt, myInput) {
       race.scrape *= Math.exp(-10 * dt);
       setScrapeSound(race.scrape);
     } else {
-      const b = car.buffer;
-      if (!b.length) continue;
-      let i = b.length - 1;
-      while (i > 0 && b[i - 1].at > now) i--;
-      const a = b[Math.max(0, i - 1)], c = b[i];
-      const f = c.at === a.at ? 1 : Math.max(0, Math.min(1, (now - a.at) / (c.at - a.at)));
-      x = a.x + (c.x - a.x) * f;
-      z = a.z + (c.z - a.z) * f;
-      h = a.h + Math.atan2(Math.sin(c.h - a.h), Math.cos(c.h - a.h)) * f;
-      v = c.v; steer = c.steer;
+      const sample = sampleRemoteCar(car.buffer, now, interpDelayMs);
+      if (!sample) continue;
+      const prevV = car.v;
+      ({ x, z, h, v, steer } = sample);
       car.vx = (x - car.prevX) / Math.max(0.001, dt);
       car.vz = (z - car.prevZ) / Math.max(0.001, dt);
-      car.prevX = x; car.prevZ = z;
+      car.prevX = x; car.prevZ = z; car.v = v;
       if (car.mesh.visible && Math.abs(v) > 10) world.spawnWheelSpray(x, z, h, v, false);
-      car.mesh.userData.animate(v, steer, dt, { braking: v < a.v - 0.8 });
+      car.mesh.userData.animate(v, steer, dt, { braking: v < prevV - 0.8 });
 
       if (mine && car.mesh.visible) {
         const dx = x - mine.x, dz = z - mine.z;
@@ -930,9 +1091,10 @@ function followCamera(dt) {
     ? { x: targetCar.mesh.position.x, z: targetCar.mesh.position.z, h: targetCar.mesh.rotation.y, v: race.mine.v }
     : race.mine;
   const [back, up] = [[11, 5], [19, 10], [0.2, 2.4]][cameraMode];
-  const fx = Math.sin(mine.h), fz = Math.cos(mine.h);
+  const lookSign = isRearHeld() && !race.finished ? -1 : 1;
+  const fx = Math.sin(mine.h) * lookSign, fz = Math.cos(mine.h) * lookSign;
   tmp.set(mine.x - fx * back, up, mine.z - fz * back);
-  if (camera.userData.snap || cameraMode === 2) camera.position.copy(tmp);
+  if (camera.userData.snap || cameraMode === 2 || lookSign < 0) camera.position.copy(tmp);
   else camera.position.lerp(tmp, 1 - Math.exp(-7 * dt));
   camera.userData.snap = false;
 
@@ -944,9 +1106,10 @@ function followCamera(dt) {
     race.shake *= Math.exp(-9 * dt);
   }
 
-  // Dynamic FOV boost at high speed
+  // Dynamic FOV boost at high speed + extra boost kick
   const speedRatio = Math.max(0, Math.min(1, (Math.abs(mine.v) - 18) / 32));
-  const targetFov = 62 + speedRatio * 10;
+  const boostKick = race.boosting ? 5.5 : 0;
+  const targetFov = 62 + speedRatio * 10 + boostKick;
   if (Math.abs(targetFov - camera.fov) > 0.05) {
     camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-6 * dt));
     camera.updateProjectionMatrix();
@@ -1023,7 +1186,7 @@ function drawHud() {
   const index = race.order.findIndex(c => c[0] === myId);
   if (index >= 0) {
     const curLap = lapOf(race.order[index][6]);
-    if (curLap > race.myLap && !race.finished) {
+      if (curLap > race.myLap && !race.finished) {
       const lapTime = race.time - race.lapStartMs;
       if (lapTime < race.bestLapMs && race.curLapSamples.length > 10) {
         race.bestLapMs = lapTime;
@@ -1032,6 +1195,7 @@ function drawHud() {
       race.curLapSamples = [];
       race.lapStartMs = race.time;
       race.myLap = curLap;
+      race.coinCount = 0;
       lapChime();
       toast(`Lap ${curLap} / ${race.laps}`);
     }
@@ -1046,19 +1210,80 @@ function drawHud() {
   $('resetBtn').hidden = !race.canReset || race.finished;
   $('iceBadge').hidden = !race.onIce || race.finished;
   $('shieldBadge').hidden = !race.shielded || race.finished;
-  $('slowBadge').hidden = (!race.slowed && performance.now() > race.slowUntil) || race.finished;
+  $('slowBadge').hidden = (!race.slowed && !race.frozen && !race.stunned && performance.now() > race.slowUntil) || race.finished;
   $('bumpBadge').hidden = performance.now() > race.bumpUntil || race.finished;
+  $('blindOverlay').style.opacity = (!race.finished && race.blinded) ? '0.86' : '0';
+  $('coinNum').textContent = String(race.coinCount || 0);
+  $('coinBadge').classList.toggle('combo', (race.coinCount || 0) >= POWERS.coinTarget);
+
+  const nowHud = performance.now();
+  const pb = $('powerBanner');
+  if (!race.finished && nowHud < race.bannerUntil && race.bannerText) {
+    pb.hidden = false;
+    pb.textContent = race.bannerText;
+  } else {
+    pb.hidden = true;
+  }
+
   $('spectateBar').hidden = !race.finished;
   if (race.finished) {
     const sc = race.cars.get(race.spectateId);
     $('specName').textContent = sc ? `Watching: ${sc.player.name}` : 'Spectating';
   }
-  const itemNames = { rocket: ['🚀', 'Candy Rocket'], snowball: ['❄️', 'Snowball'], shield: ['🛡️', "Santa's Shield"], jingle: ['🔔', 'Jingle Boost'] };
-  const itemMeta = race.myItem ? itemNames[race.myItem] : null;
-  $('itemSlot').hidden = !itemMeta || race.finished;
-  if (itemMeta) {
-    $('itemIcon').textContent = itemMeta[0];
-    $('itemName').textContent = itemMeta[1];
+  const slot = $('itemSlot');
+  if (race.finished || (!race.myPower && !race.rouletteTimer)) {
+    slot.hidden = true;
+  } else {
+    slot.hidden = false;
+    if (!race.rouletteTimer) {
+      const meta = POWER_BY_ID[race.myPower];
+      if (meta) {
+        $('itemIcon').textContent = meta.icon;
+        $('itemName').textContent = meta.name;
+        $('itemHint').textContent = meta.rear ? 'Space · B Rear' : 'Space';
+      }
+    }
+  }
+
+  // Incoming projectile warning & Homing Snowflake target lock-on marker
+  let incoming = false;
+  if (!race.finished && race.mine) {
+    const fx = Math.sin(race.mine.h), fz = Math.cos(race.mine.h);
+    for (const pr of world.getProjectiles()) {
+      const dx = race.mine.x - pr.x, dz = race.mine.z - pr.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq > 16 && dSq < 48 * 48) {
+        const dotBehind = dx * fx + dz * fz;
+        const movingToward = dx * Math.sin(pr.h) + dz * Math.cos(pr.h);
+        if (dotBehind > 0 && movingToward > 0) { incoming = true; break; }
+      }
+    }
+  }
+  $('warnArrow').hidden = !incoming;
+
+  const lockEl = $('lockMarker');
+  let lockedCar = null;
+  if (!race.finished && race.myPower === 'snowflake' && !race.rouletteTimer && race.mine) {
+    let bestProg = POWERS.effects.snowflake.lockRange;
+    const myRow = race.order.find(r => r[0] === myId);
+    const myProg = myRow ? myRow[6] : race.mine.progress;
+    for (const row of race.order) {
+      if (row[0] === myId || row[7] !== null || row[9]) continue;
+      const dp = row[6] - myProg;
+      if (dp > 1.5 && dp < bestProg) {
+        bestProg = dp;
+        lockedCar = race.cars.get(row[0]);
+      }
+    }
+  }
+  if (lockedCar && lockedCar.mesh.visible) {
+    tmp.copy(lockedCar.mesh.position).setY(2.2).project(camera);
+    if (tmp.z < 1) {
+      lockEl.hidden = false;
+      lockEl.style.transform = `translate(${(tmp.x + 1) * innerWidth / 2}px, ${(1 - tmp.y) * innerHeight / 2}px) translate(-50%, -100%)`;
+    } else lockEl.hidden = true;
+  } else {
+    lockEl.hidden = true;
   }
   $('driftFill').style.width = `${Math.round((race.mine?.driftCharge || 0) * 100)}%`;
 
@@ -1168,7 +1393,15 @@ function showResults(results) {
   const winner = results[0];
   $('winner').textContent = winner.totalMs === null ? 'Race over' : `🏆 ${winner.name} wins!`;
   $('resultRows').replaceChildren(...results.map(r => el('tr', { className: r.id === myId ? 'me' : '' },
-    ...[r.position, r.name, fmt(r.totalMs), r.bestLapMs === null ? '-' : fmt(r.bestLapMs)].map(v => el('td', { textContent: v })))));
+    ...[
+      r.position,
+      r.name,
+      fmt(r.totalMs),
+      r.bestLapMs === null ? '-' : fmt(r.bestLapMs),
+      r.powersUsed ?? 0,
+      r.hitsLanded ?? 0,
+      r.hitsTaken ?? 0
+    ].map(v => el('td', { textContent: v })))));
   renderLobby();
   show('results');
 }
@@ -1178,7 +1411,7 @@ initControls(
   () => screen === 'race',
   () => { cameraMode = (cameraMode + 1) % 3; },
   () => { if (race?.canReset) ask('resetCar'); },
-  () => { if (race?.myItem && !race.finished) ask('useItem'); }
+  rear => triggerPower(rear)
 );
 
 // ---------------------------------------------------------------- main loop & Auto quality scaler
@@ -1195,12 +1428,13 @@ renderer.setAnimationLoop(now => {
   dbgElapsed += dt;
   if (dbgElapsed >= 1.0) {
     curFps = Math.round(dbgFrames / dbgElapsed);
-    snapHz = Math.round(snapCount / dbgElapsed);
-    dbgFrames = 0; dbgElapsed = 0; snapCount = 0;
+    dbgFrames = 0; dbgElapsed = 0;
     if (debugOn) {
+      const ns = net.getStats();
       $('debugOverlay').textContent =
-        `FPS: ${curFps} | Quality: ${effectiveQuality} | DrawCalls: ${renderer.info.render.calls}\n` +
-        `Ping: ${pingMs} ms | Snap: ${snapHz} Hz | Size: ${lastSnapBytes} B | Tick: ${serverTickMs.toFixed(2)} ms`;
+        `FPS: ${curFps} | Quality: ${lowBandwidth ? 'low-bw' : effectiveQuality} | DrawCalls: ${renderer.info.render.calls} | Transport: ${ns.transport}\n` +
+        `RTT: ${ns.rtt} ms | Jitter: ${ns.jitter} ms | Loss: ${ns.lossPct}% | Interp: ${ns.interpDelayMs} ms\n` +
+        `Snap: ${ns.snapHz} Hz (${ns.netMode}) | Size: ${ns.lastSnapBytes} B (${ns.bytesPerSec} B/s) | SrvTick: ${ns.serverTickMs.toFixed(2)} ms`;
     }
   }
 

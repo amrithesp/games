@@ -252,7 +252,72 @@ export function createCar(type, color, { isPlayer = false, number = 1 } = {}) {
     }
   }
 
-  let roll = 0, pitch = 0, bobPhase = Math.random() * 10;
+  // Status FX attachments: Santa's Shield Fresnel bubble, Freeze ice cage, Stun orbiting stars
+  const shieldGeo = new THREE.SphereGeometry(Math.max(s.len, s.w) * 0.62, 20, 14);
+  const shieldMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uColor: { value: new THREE.Color('#4ade80') }
+    },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vViewPos;
+      void main() {
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormal = normalize(normalMatrix * normal);
+        vViewPos = -mvPos.xyz;
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uColor;
+      varying vec3 vNormal;
+      varying vec3 vViewPos;
+      void main() {
+        vec3 n = normalize(vNormal);
+        vec3 v = normalize(vViewPos);
+        float rim = pow(1.0 - abs(dot(n, v)), 2.2);
+        float pulse = 0.78 + 0.22 * sin(uTime * 5.0);
+        gl_FragColor = vec4(uColor * (0.9 + rim * 0.7), clamp(rim * 0.85 * pulse + 0.08, 0.0, 0.92));
+      }
+    `
+  });
+  const shieldMesh = new THREE.Mesh(shieldGeo, shieldMat);
+  shieldMesh.position.set(0, 1.0, 0);
+  shieldMesh.visible = false;
+  car.add(shieldMesh);
+
+  const iceMat = new THREE.MeshPhysicalMaterial({
+    color: '#bae6fd',
+    roughness: 0.08,
+    metalness: 0.1,
+    transmission: 0.25,
+    transparent: true,
+    opacity: 0.56
+  });
+  const freezeMesh = new THREE.Mesh(new THREE.BoxGeometry(s.w + 0.75, s.body + 1.15, s.len + 0.7), iceMat);
+  freezeMesh.position.set(0, 1.05, 0);
+  freezeMesh.visible = false;
+  car.add(freezeMesh);
+
+  const starsGroup = new THREE.Group();
+  starsGroup.position.set(0, top + s.cabin + 0.75, 0);
+  starsGroup.visible = false;
+  const starMat = new THREE.MeshStandardMaterial({ color: '#ffd166', emissive: '#fbbf24', emissiveIntensity: 2.2 });
+  const starGeo = new THREE.OctahedronGeometry(0.22, 0);
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const st = new THREE.Mesh(starGeo, starMat);
+    st.position.set(Math.cos(a) * 0.95, 0, Math.sin(a) * 0.95);
+    starsGroup.add(st);
+  }
+  car.add(starsGroup);
+
+  let roll = 0, pitch = 0, bobPhase = Math.random() * 10, fxTime = 0;
   let hitWobble = 0, hitFlash = 0, dentLevel = 0, isGhost = false;
   car.userData = {
     headlight,
@@ -261,6 +326,11 @@ export function createCar(type, color, { isPlayer = false, number = 1 } = {}) {
       isGhost = on;
       paint.transparent = on;
       paint.opacity = on ? 0.55 : 1.0;
+    },
+    setStatusFx({ shielded = false, frozen = false, stunned = false } = {}) {
+      shieldMesh.visible = shielded;
+      freezeMesh.visible = frozen;
+      starsGroup.visible = stunned;
     },
     onHit(strength = 0.5) {
       hitWobble = Math.max(hitWobble, Math.min(1, strength)) * (Math.random() > 0.5 ? 1 : -1);
@@ -296,6 +366,11 @@ export function createCar(type, color, { isPlayer = false, number = 1 } = {}) {
       chassis.position.y = Math.sin(bobPhase) * bump * speedRatio;
       chassis.rotation.z = roll;
       chassis.rotation.x = pitch;
+
+      // Animate active shield & stun stars without allocations
+      fxTime += dt;
+      if (shieldMesh.visible) shieldMat.uniforms.uTime.value = fxTime;
+      if (starsGroup.visible) starsGroup.rotation.y += dt * 4.8;
 
       // Brighten brake lights when braking or briefly on impact
       tailMat.emissiveIntensity = braking ? 3.8 : 0.9;

@@ -1,6 +1,6 @@
 // Rooms, lobby membership and the race rules (6-18 players, host-only start, no late joining).
 import { randomInt, randomUUID } from 'node:crypto';
-import { CARS, COLORS, MIN_PLAYERS, MAX_PLAYERS, COLLISION_MODES, DEFAULT_COLLISION, OBSTACLE_MODES, DEFAULT_OBSTACLES, WEATHER_MODES, DEFAULT_WEATHER, EMOTES } from '../shared/cars.js';
+import { CARS, COLORS, MIN_PLAYERS, MAX_PLAYERS, COLLISION_MODES, DEFAULT_COLLISION, OBSTACLE_MODES, DEFAULT_OBSTACLES, WEATHER_MODES, DEFAULT_WEATHER, POWER_MODES, DEFAULT_POWERS, EMOTES } from '../shared/cars.js';
 import { DEFAULT_MAP, MAPS } from '../shared/track.js';
 import { Race } from './raceManager.js';
 import { database } from './database.js';
@@ -31,7 +31,8 @@ export class RoomManager {
   publicRoom(room) {
     return {
       code: room.code, status: room.status, hostId: room.hostId, laps: room.laps, map: room.map,
-      collision: room.collision, obstacles: room.obstacles, weather: room.weather, items: room.items, botsAllowed: ALLOW_BOTS,
+      collision: room.collision, obstacles: room.obstacles, weather: room.weather,
+      powers: room.powers, items: room.powers !== 'off', botsAllowed: ALLOW_BOTS,
       min: MIN_PLAYERS, max: MAX_PLAYERS,
       players: room.players.map(({ id, name, car, color, ready, bot, connected }) => ({ id, name, car, color, ready, bot, connected }))
     };
@@ -64,7 +65,7 @@ export class RoomManager {
     do code = Array.from({ length: 5 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
     while (this.rooms.has(code));
     const player = this.newPlayer(profile);
-    const room = { code, status: 'waiting', hostId: player.id, laps: 3, map: DEFAULT_MAP, collision: DEFAULT_COLLISION, obstacles: DEFAULT_OBSTACLES, weather: DEFAULT_WEATHER, items: true, players: [player], race: null, results: null };
+    const room = { code, status: 'waiting', hostId: player.id, laps: 3, map: DEFAULT_MAP, collision: DEFAULT_COLLISION, obstacles: DEFAULT_OBSTACLES, weather: DEFAULT_WEATHER, powers: DEFAULT_POWERS, players: [player], race: null, results: null };
     this.rooms.set(code, room);
     this.attach(socket, room, player);
     return this.session(room, player);
@@ -95,7 +96,12 @@ export class RoomManager {
     if (!player) return fail('Session expired');
     this.attach(socket, room, player);
     this.broadcast(room);
-    return { ...this.session(room, player), results: room.results };
+    return {
+      ...this.session(room, player),
+      results: room.results,
+      grid: room.race ? room.race.entries.map(e => e.player.id) : null,
+      serverGoAt: room.race ? Date.now() - room.race.time : null
+    };
   }
 
   update(socket, data) {
@@ -109,9 +115,42 @@ export class RoomManager {
     if (room.hostId === player.id && COLLISION_MODES.includes(data?.collision)) room.collision = data.collision;
     if (room.hostId === player.id && OBSTACLE_MODES.includes(data?.obstacles)) room.obstacles = data.obstacles;
     if (room.hostId === player.id && WEATHER_MODES.includes(data?.weather)) room.weather = data.weather;
-    if (room.hostId === player.id && typeof data?.items === 'boolean') room.items = data.items;
+    if (room.hostId === player.id && POWER_MODES.includes(data?.powers)) room.powers = data.powers;
+    else if (room.hostId === player.id && typeof data?.items === 'boolean') room.powers = data.items ? 'normal' : 'off';
     this.broadcast(room);
     return { success: true };
+  }
+
+  setNetMode(socket, mode) {
+    const { room, player } = this.context(socket);
+    if (!room?.race) return;
+    if (mode === 'high' || mode === 'auto' || mode === 'low') {
+      room.race.setNetMode(player.id, mode);
+    }
+  }
+
+  getStats() {
+    let players = 0, connectedHumans = 0, activeRaces = 0;
+    let avgTickMs = 0, p99TickMs = 0, bytesSentPerSec = 0;
+    for (const room of this.rooms.values()) {
+      players += room.players.length;
+      for (const p of room.players) if (!p.bot && p.connected) connectedHumans++;
+      if (room.race) {
+        activeRaces++;
+        avgTickMs += room.race.avgTickMs;
+        p99TickMs = Math.max(p99TickMs, room.race.p99TickMs);
+        bytesSentPerSec += room.race.bytesPerSec;
+      }
+    }
+    return {
+      rooms: this.rooms.size,
+      activeRaces,
+      players,
+      connectedHumans,
+      avgTickMs: activeRaces ? Number((avgTickMs / activeRaces).toFixed(3)) : 0,
+      p99TickMs: Number(p99TickMs.toFixed(3)),
+      bytesSentPerSec: Math.round(bytesSentPerSec)
+    };
   }
 
   hostOnly(socket) {
@@ -154,18 +193,29 @@ export class RoomManager {
     room.players = racers;
     room.status = 'racing';
     room.results = null;
+    const emitTo = (playerId, event, payload, volatile = false) => {
+      const p = room.players.find(x => x.id === playerId);
+      if (!p || p.bot || !p.connected || !p.socketId) return;
+      const sock = this.io.sockets.sockets.get(p.socketId);
+      if (!sock) return;
+      if (volatile) sock.volatile.emit(event, payload);
+      else sock.emit(event, payload);
+    };
     room.race = new Race(room.players, room.laps,
       (event, payload) => this.io.to(room.code).emit(event, payload),
       results => this.finish(room, results),
       room.map,
       room.collision,
       room.obstacles,
-      room.items);
+      room.powers,
+      emitTo);
     this.broadcast(room);
     this.io.to(room.code).emit('raceStarting', {
       laps: room.laps, map: room.map, collision: room.collision, obstacles: room.obstacles,
-      weather: room.weather, items: room.items,
-      grid: room.players.map(p => p.id), first: room.race.snapshot()
+      weather: room.weather, powers: room.powers, items: room.powers !== 'off',
+      serverGoAt: Date.now() + 4000,
+      grid: room.players.map(p => p.id),
+      first: room.race.encodeGlobal()
     });
     room.race.start();
     return { success: true };
@@ -183,7 +233,9 @@ export class RoomManager {
           won: r.position === 1,
           podium: r.position <= 3,
           clean: r.crashes === 0,
-          gifts: r.gifts || 0
+          gifts: r.gifts || 0,
+          hitsLanded: r.hitsLanded || 0,
+          hitsTaken: r.hitsTaken || 0
         });
         const player = room.players.find(p => p.id === r.id);
         if (player?.socketId) this.io.to(player.socketId).emit('xpUpdate', xpRes);
@@ -215,10 +267,10 @@ export class RoomManager {
     return { success: room.race.requestReset(player.id) };
   }
 
-  useItem(socket) {
+  useItem(socket, data) {
     const { room, player } = this.context(socket);
     if (!room?.race) return fail('Not in a race');
-    return { success: room.race.useItem(player.id) };
+    return { success: room.race.useItem(player.id, data) };
   }
 
   emote(socket, idx) {

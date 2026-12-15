@@ -1,7 +1,8 @@
 // Arcade vehicle & collision physics. The server runs this as the single source of truth;
 // the browser runs the same code to predict its own car and wall contacts between updates.
-import { nearest, gridSlot, pointAt } from './track.js';
+import { nearest, nearestGlobal, gridSlot, pointAt } from './track.js';
 import { CARS } from './cars.js';
+import { POWERS } from './powers.js';
 
 export const DT = 1 / 60;
 export const CAR_RADIUS = 1.7;
@@ -75,8 +76,15 @@ export function createState(track, slot, id = slot) {
     wallScrape: 0,
     iceUntil: 0,
     slowUntil: 0,
+    freezeUntil: 0,
+    stunUntil: 0,
+    blindUntil: 0,
     shieldUntil: 0,
     boostUntil: 0,
+    hitInvulnUntil: 0,
+    slowFactor: 1,
+    coinCount: 0,
+    coinBonusUntil: 0,
     driftCharge: 0,
     obsCooldowns: null,
     padCooldowns: null
@@ -116,17 +124,21 @@ export function stepCar(track, s, input, spec, dt = DT, timeMs = 0) {
   s.steer += clamp(targetSteer - s.steer, -7 * safeDt, 7 * safeDt);
 
   const dist = s.idx * track.step;
-  const onIce = isOnIce(track, dist) || (s.iceUntil > timeMs);
+  const onIce = isOnIce(track, dist) || (s.iceUntil > timeMs) || (s.freezeUntil > timeMs);
   const boosting = s.boostUntil > timeMs;
-  const maxSpd = spec.maxSpeed + (boosting ? 11 : 0);
-  const accelMul = (onIce ? 0.72 : 1) * (boosting ? 1.45 : 1);
+  const frozenOrSlowed = (s.slowUntil > timeMs) || (s.freezeUntil > timeMs) || (s.stunUntil > timeMs);
+  const coinBonus = (s.coinCount || 0) >= POWERS.coinTarget ? POWERS.coinBonusSpeed : 0;
+  const slowCapMul = frozenOrSlowed ? clamp(finite(s.slowFactor, 0.72), 0.48, 1) : 1;
+  if (!frozenOrSlowed) s.slowFactor = 1;
+  const maxSpd = (spec.maxSpeed + coinBonus + (boosting ? POWERS.effects.boost.bonusSpeed : 0)) * slowCapMul;
+  const accelMul = (onIce ? 0.72 : 1) * (boosting ? POWERS.effects.boost.accelMul : frozenOrSlowed ? 0.65 : 1);
   const brakeMul = onIce ? 0.65 : 1;
-  const turnMul = onIce ? 0.74 : 1;
+  const turnMul = (s.stunUntil > timeMs ? 0.6 : 1) * (onIce ? 0.74 : 1);
 
   if (boosting && s.v < maxSpd * 0.92) {
     s.v += 24 * safeDt;
   } else if (throttle > 0) {
-    s.v += spec.accel * accelMul * throttle * (1 - 0.55 * clamp(s.v / maxSpd, 0, 1)) * safeDt;
+    s.v += spec.accel * accelMul * throttle * (1 - 0.55 * clamp(s.v / Math.max(1, maxSpd), 0, 1)) * safeDt;
   } else if (throttle < 0) {
     s.v -= (s.v > 0.5 ? 38 * brakeMul : 9) * safeDt;
   } else {
@@ -569,31 +581,191 @@ export function checkBoostPads(track, s, spec, timeMs) {
   return null;
 }
 
-/** Item box pickup check (8s respawn per box). */
-export function checkItemBoxes(track, s, timeMs, respawnMap) {
-  if (!track?.itemBoxes || timeMs < 0) return null;
-  for (let i = 0; i < track.itemBoxes.length; i++) {
-    const box = track.itemBoxes[i];
+/** Returns active power-up boxes for the track and mode ('off' | 'normal' | 'chaos'). */
+export function getActivePowerBoxes(track, mode = 'normal') {
+  if (!track?.powerBoxes || mode === 'off') return [];
+  if (mode === 'chaos') return track.powerBoxes;
+  return track.powerBoxes.filter(b => b.tier !== 'chaos');
+}
+
+/** Power box pickup check (5s respawn in Normal, 2.8s in Chaos). */
+export function checkPowerBoxes(track, s, timeMs, respawnMap, mode = 'normal') {
+  const list = getActivePowerBoxes(track, mode);
+  if (!list.length || timeMs < 0) return null;
+  const respawnMs = mode === 'chaos' ? POWERS.chaosBoxRespawnMs : POWERS.boxRespawnMs;
+  const rSq = POWERS.boxRadius * POWERS.boxRadius;
+  for (let i = 0; i < list.length; i++) {
+    const box = list[i];
     if (respawnMap && timeMs < (respawnMap.get(box.id) ?? -Infinity)) continue;
     const dx = s.x - box.x, dz = s.z - box.z;
-    if (dx * dx + dz * dz <= 5.5) {
-      if (respawnMap) respawnMap.set(box.id, timeMs + 8000);
+    if (dx * dx + dz * dz <= rSq) {
+      if (respawnMap) respawnMap.set(box.id, timeMs + respawnMs);
       return box;
     }
   }
   return null;
 }
+export const checkItemBoxes = checkPowerBoxes;
 
-/** Applies an item hit (rocket / snowball) to a target state, honoring Santa's Shield. */
-export function applyItemHit(targetState, kind, timeMs) {
+/** Candy coin pickup check for combo speed bonus (shared between server & client). */
+export function checkCoins(track, s, timeMs, respawnMap) {
+  if (!track?.coins?.length || timeMs < 0) return null;
+  const rSq = POWERS.coinMagnetRadius * POWERS.coinMagnetRadius;
+  for (let i = 0; i < track.coins.length; i++) {
+    const coin = track.coins[i];
+    if (respawnMap && timeMs < (respawnMap.get(coin.id) ?? -Infinity)) continue;
+    const dx = s.x - coin.x, dz = s.z - coin.z;
+    if (dx * dx + dz * dz <= rSq) {
+      if (respawnMap) respawnMap.set(coin.id, timeMs + POWERS.coinRespawnMs);
+      s.coinCount = Math.min(POWERS.coinTarget, (s.coinCount || 0) + 1);
+      return coin;
+    }
+  }
+  return null;
+}
+
+/** Clears active power status effects (used on disconnect or track reset). */
+export function clearPowerStatuses(s) {
+  if (!s) return;
+  s.freezeUntil = 0;
+  s.stunUntil = 0;
+  s.blindUntil = 0;
+  s.slowUntil = 0;
+  s.shieldUntil = 0;
+  s.slowFactor = 1;
+}
+
+/**
+ * Applies a power attack hit to a target car state.
+ * Respects Santa's Shield, stun invulnerability window, min speed floor, and Monster Sled resistance.
+ */
+export function applyPowerHit(targetState, kind, timeMs, { spec = null, mode = 'normal', bypassInvuln = false } = {}) {
+  if (!targetState) return { hit: false, blocked: false, invuln: false };
+
+  // Shield absorbs one attack hit cleanly (unless bypassed, never bypassed for attacks)
   if (targetState.shieldUntil && timeMs < targetState.shieldUntil) {
     targetState.shieldUntil = 0;
-    return { blocked: true };
+    targetState.hitInvulnUntil = Math.max(finite(targetState.hitInvulnUntil, 0), timeMs + 250);
+    return { hit: false, blocked: true, invuln: false };
   }
-  const slow = kind === 'rocket' ? 0.36 : 0.25;
-  const floor = Math.min(targetState.v, OBSTACLES.minSpeedAfterHit);
-  targetState.v = Math.max(floor, targetState.v * (1 - slow));
-  targetState.spin = clamp(finite(targetState.spin, 0) + (kind === 'rocket' ? 0.65 : 0.3), -COLLISION.maxSpin, COLLISION.maxSpin);
-  targetState.slowUntil = timeMs + 1100;
-  return { blocked: false };
+
+  // Prevent endless chain-stuns on an already-stunned car
+  if (!bypassInvuln && targetState.hitInvulnUntil && timeMs < targetState.hitInvulnUntil) {
+    return { hit: false, blocked: false, invuln: true };
+  }
+
+  const chaosDur = mode === 'chaos' ? POWERS.chaosScale.durationMul : 1;
+  const chaosStr = mode === 'chaos' ? POWERS.chaosScale.strengthMul : 1;
+  const resist = spec?.obstacleResist ?? 1.0;
+
+  if (kind === 'bells') {
+    const dur = Math.round(POWERS.effects.bells.durationMs * chaosDur);
+    targetState.blindUntil = Math.max(finite(targetState.blindUntil, 0), timeMs + dur);
+    targetState.hitInvulnUntil = Math.max(finite(targetState.hitInvulnUntil, 0), timeMs + 600);
+    return { hit: true, blocked: false, invuln: false };
+  }
+
+  let slowRatio = 0.25;
+  let durMs = 1000;
+  let spin = 0;
+
+  if (kind === 'rocket') {
+    slowRatio = POWERS.effects.rocket.slowRatio;
+    durMs = POWERS.effects.rocket.durationMs;
+    spin = POWERS.effects.rocket.spin;
+    targetState.stunUntil = Math.max(finite(targetState.stunUntil, 0), timeMs + Math.round(durMs * chaosDur));
+  } else if (kind === 'snowflake') {
+    slowRatio = POWERS.effects.snowflake.slowRatio;
+    durMs = POWERS.effects.snowflake.durationMs;
+    spin = 0.24;
+    targetState.freezeUntil = Math.max(finite(targetState.freezeUntil, 0), timeMs + Math.round(durMs * chaosDur));
+    targetState.iceUntil = Math.max(finite(targetState.iceUntil, 0), timeMs + Math.round(durMs * chaosDur));
+  } else if (kind === 'snowballs' || kind === 'snowball') {
+    slowRatio = POWERS.effects.snowballs.slowRatio;
+    durMs = POWERS.effects.snowballs.durationMs;
+    spin = POWERS.effects.snowballs.spin;
+    targetState.slowUntil = Math.max(finite(targetState.slowUntil, 0), timeMs + Math.round(durMs * chaosDur));
+  } else if (kind === 'cocoa') {
+    slowRatio = 0.18;
+    durMs = POWERS.effects.cocoa.durationMs;
+    spin = POWERS.effects.cocoa.spin;
+    targetState.stunUntil = Math.max(finite(targetState.stunUntil, 0), timeMs + Math.round(durMs * chaosDur));
+    targetState.iceUntil = Math.max(finite(targetState.iceUntil, 0), timeMs + Math.round(durMs * chaosDur));
+  } else if (kind === 'bomb') {
+    slowRatio = POWERS.effects.bomb.slowRatio;
+    durMs = POWERS.effects.bomb.durationMs;
+    spin = 0.72;
+    targetState.stunUntil = Math.max(finite(targetState.stunUntil, 0), timeMs + Math.round(durMs * chaosDur));
+    targetState.vl = clamp(finite(targetState.vl, 0) + (Math.random() > 0.5 ? 1 : -1) * POWERS.effects.bomb.launchLateral, -14, 14);
+  } else if (kind === 'blizzard') {
+    slowRatio = POWERS.effects.blizzard.slowRatio;
+    durMs = POWERS.effects.blizzard.durationMs;
+    spin = 0.35;
+    targetState.freezeUntil = Math.max(finite(targetState.freezeUntil, 0), timeMs + Math.round(durMs * chaosDur));
+    targetState.iceUntil = Math.max(finite(targetState.iceUntil, 0), timeMs + Math.round(durMs * chaosDur));
+  }
+
+  const effSlow = clamp(slowRatio * chaosStr * resist, 0, 0.65);
+  if (targetState.v > 0 && effSlow > 0) {
+    const floor = Math.min(targetState.v, POWERS.minSpeedAfterHit);
+    targetState.v = Math.max(floor, targetState.v * (1 - effSlow));
+  }
+  targetState.slowFactor = Math.min(finite(targetState.slowFactor, 1), clamp(1 - effSlow * 0.65, 0.52, 0.92));
+  targetState.slowUntil = Math.max(finite(targetState.slowUntil, 0), timeMs + Math.round(durMs * chaosDur));
+  if (spin > 0) {
+    const dir = targetState.spin >= 0 ? 1 : -1;
+    targetState.spin = clamp(finite(targetState.spin, 0) + dir * spin * resist, -COLLISION.maxSpin, COLLISION.maxSpin);
+  }
+  targetState.hitInvulnUntil = Math.max(finite(targetState.hitInvulnUntil, 0), timeMs + POWERS.invulnMs);
+  return { hit: true, blocked: false, invuln: false };
+}
+
+export const applyItemHit = applyPowerHit;
+
+/**
+ * Safely swaps two cars' world positions and progress for Magic Teleport.
+ * Checks wall bounds and nearby cars to guarantee no spawn inside walls or cars.
+ */
+export function safeTeleportSwap(track, aState, bState, allStates = [], timeMs = 0) {
+  if (!track || !aState || !bState) return false;
+  const snapA = { x: aState.x, z: aState.z, h: aState.h, idx: aState.idx, progress: aState.progress, along: aState.along };
+  const snapB = { x: bState.x, z: bState.z, h: bState.h, idx: bState.idx, progress: bState.progress, along: bState.along };
+
+  const placeFree = (s, target, otherId) => {
+    const p = track.pts[nearestGlobal(track, target.x, target.z)] || track.pts[0];
+    let x = target.x, z = target.z;
+    const baseLat = (x - p.x) * p.nx + (z - p.z) * p.nz;
+    const maxSafeLat = Math.max(1, track.wall - 2.0);
+    const tryOffsets = [0, 2.8, -2.8, 5.4, -5.4];
+    for (let k = 0; k < tryOffsets.length; k++) {
+      const lat = clamp(baseLat + tryOffsets[k], -maxSafeLat, maxSafeLat);
+      const tx = p.x + p.nx * lat;
+      const tz = p.z + p.nz * lat;
+      let clear = true;
+      for (let i = 0; i < allStates.length; i++) {
+        const o = allStates[i];
+        if (!o || o === s || o.id === otherId) continue;
+        if ((o.x - tx) ** 2 + (o.z - tz) ** 2 < POWERS.effects.teleport.safeClearance ** 2) {
+          clear = false;
+          break;
+        }
+      }
+      if (clear) { x = tx; z = tz; break; }
+    }
+    s.x = x;
+    s.z = z;
+    s.h = p.heading;
+    s.idx = nearestGlobal(track, x, z);
+    const cp = track.pts[s.idx];
+    s.along = (x - cp.x) * cp.tx + (z - cp.z) * cp.tz;
+    s.progress = target.progress;
+    s.vl = 0;
+    s.spin = 0;
+    s.ghostUntil = Math.max(finite(s.ghostUntil, 0), timeMs + 900);
+    constrain(track, s, DT);
+  };
+
+  placeFree(aState, snapB, bState.id);
+  placeFree(bState, snapA, aState.id);
+  return true;
 }

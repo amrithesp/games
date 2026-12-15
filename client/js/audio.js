@@ -543,20 +543,101 @@ export function boostSound() {
   playTone(880, 0.1, 0.22, 0.08, 'sine');
 }
 
+function connectSpatialOrBus(pos) {
+  if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return effectsBus;
+  const t = ctx.currentTime;
+  const panner = ctx.createPanner();
+  panner.panningModel = 'equalpower';
+  panner.distanceModel = 'inverse';
+  panner.refDistance = 10;
+  panner.maxDistance = 95;
+  panner.rolloffFactor = 1.35;
+  if (panner.positionX) {
+    panner.positionX.setValueAtTime(pos.x, t);
+    panner.positionY.setValueAtTime(1, t);
+    panner.positionZ.setValueAtTime(pos.z, t);
+  }
+  panner.connect(effectsBus);
+  return panner;
+}
+
+export function rouletteTick(final = false) {
+  if (!ctx || ctx.state !== 'running' || audioCfg.muted || document.hidden) return;
+  if (final) {
+    playTone(783.99, 0, 0.09, 0.1, 'triangle');
+    playTone(1046.5, 0.04, 0.16, 0.11, 'sine');
+    playTone(1318.5, 0.09, 0.22, 0.09, 'sine');
+  } else {
+    playTone(700 + Math.random() * 140, 0, 0.035, 0.045, 'triangle');
+  }
+}
+
+export function coinSound() {
+  if (!ctx || ctx.state !== 'running' || audioCfg.muted || document.hidden) return;
+  playTone(987.77, 0, 0.06, 0.08, 'sine');
+  playTone(1318.5, 0.045, 0.14, 0.08, 'sine');
+}
+
 export function itemPickupSound() {
   playTone(587.33, 0, 0.08, 0.09, 'sine');
   playTone(783.99, 0.05, 0.12, 0.1, 'triangle');
   playTone(1046.5, 0.1, 0.16, 0.09, 'sine');
 }
 
-export function itemUseSound(item) {
-  if (item === 'jingle') { boostSound(); return; }
-  if (item === 'shield') {
-    playTone(523.25, 0, 0.22, 0.09, 'sine');
-    playTone(783.99, 0.04, 0.28, 0.08, 'sine');
+export function itemUseSound(item, pos = null) {
+  if (!ctx || ctx.state !== 'running' || audioCfg.muted || document.hidden) return;
+  const dest = connectSpatialOrBus(pos);
+  if (item === 'boost' || item === 'jingle') {
+    playTone(440, 0, 0.14, 0.09, 'sawtooth', dest);
+    playTone(659.25, 0.05, 0.18, 0.09, 'triangle', dest);
+    playTone(880, 0.1, 0.24, 0.08, 'sine', dest);
+  } else if (item === 'shield') {
+    playTone(523.25, 0, 0.22, 0.09, 'sine', dest);
+    playTone(783.99, 0.04, 0.28, 0.08, 'sine', dest);
+  } else if (item === 'bells') {
+    playTone(1174.66, 0, 0.22, 0.09, 'sine', dest);
+    playTone(1479.98, 0.06, 0.24, 0.09, 'sine', dest);
+    playTone(1760.0, 0.12, 0.3, 0.08, 'sine', dest);
+  } else if (item === 'teleport') {
+    [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => playTone(f, i * 0.04, 0.14, 0.08, 'sine', dest));
+  } else if (item === 'blizzard') {
+    playTone(392, 0, 0.28, 0.1, 'triangle', dest);
+    playTone(1244, 0.03, 0.35, 0.06, 'sine', dest);
+  } else if (item === 'snowflake') {
+    playTone(987, 0, 0.14, 0.08, 'sine', dest);
+    playTone(1480, 0.05, 0.18, 0.07, 'sine', dest);
+  } else if (item === 'cocoa' || item === 'bomb') {
+    playTone(item === 'bomb' ? 190 : 280, 0, 0.12, 0.09, 'triangle', dest);
+  } else {
+    // Rocket or Triple Snowballs launch whoosh
+    playTone(item === 'rocket' ? 320 : 540, 0, 0.15, 0.1, 'sawtooth', dest);
+    playTone(item === 'rocket' ? 210 : 420, 0.05, 0.18, 0.07, 'triangle', dest);
+  }
+}
+
+export function powerHitSound(kind, blocked = false, pos = null) {
+  if (!ctx || ctx.state !== 'running' || audioCfg.muted || document.hidden) return;
+  const dest = connectSpatialOrBus(pos);
+  if (blocked) {
+    // Shield pop deflect chime
+    playTone(880, 0, 0.12, 0.1, 'triangle', dest);
+    playTone(587.33, 0.05, 0.16, 0.08, 'sine', dest);
     return;
   }
-  playTone(item === 'rocket' ? 320 : 520, 0, 0.16, 0.1, 'sawtooth');
+  if (kind === 'snowflake' || kind === 'blizzard') {
+    playTone(1480, 0, 0.14, 0.08, 'sine', dest);
+    playTone(1975, 0.04, 0.22, 0.07, 'sine', dest);
+  } else if (kind === 'bells') {
+    playTone(1567.98, 0, 0.32, 0.1, 'sine', dest);
+    playTone(2093.0, 0.04, 0.36, 0.08, 'sine', dest);
+  } else if (kind === 'teleport') {
+    playTone(1046.5, 0, 0.16, 0.09, 'sine', dest);
+    playTone(1567.98, 0.06, 0.22, 0.08, 'sine', dest);
+  } else if (kind === 'bomb' || kind === 'rocket') {
+    collisionSound(kind === 'bomb' ? 0.9 : 0.8, false, pos);
+  } else {
+    collisionSound(0.45, true, pos);
+  }
 }
 
 // Gentle original winter music-box loop (synthesized chimes, zero copyrighted melodies)

@@ -6,7 +6,7 @@
   "main": "server/server.js",
   "scripts": {
     "start": "node server/server.js",
-    "test": "node test/track.test.js && node test/collision.test.js && node test/features.test.js && node test/race.test.js"
+    "test": "node test/track.test.js && node test/collision.test.js && node test/net.test.js && node test/features.test.js && node test/powers.test.js && node test/race.test.js"
   },
   "engines": { "node": ">=18" },
   "dependencies": {

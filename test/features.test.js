@@ -12,6 +12,7 @@ import {
   OBSTACLES, createState, stepCar, checkObstacles, checkBoostPads, applyItemHit, DT
 } from '../shared/physics.js';
 import { buildPodiumData } from '../shared/podiumData.js';
+import { decodeSnapshot } from '../shared/snapshotCodec.js';
 
 const ok = label => console.log('  PASS', label);
 const track = getTrack('village');
@@ -80,7 +81,7 @@ console.log('Running feature & network tests...');
   assert.equal(blocked.blocked, true);
   assert.equal(target.v, 40);
 
-  const unblocked = applyItemHit(target, 'rocket', 3100);
+  const unblocked = applyItemHit(target, 'rocket', 3400);
   assert.equal(unblocked.blocked, false);
   assert.ok(target.v < 30 && target.v >= OBSTACLES.minSpeedAfterHit);
 
@@ -142,11 +143,17 @@ console.log('Running feature & network tests...');
     await ask(host, 'addBots'); // fills to minimum 6 racers (1 human + 5 bots)
     assert.ok((await ask(host, 'update', { laps: 1, map: 'village', obstacles: 'few' })).success);
 
+    let gridIds = [];
+    host.on('raceStarting', d => {
+      if (Array.isArray(d?.grid)) gridIds = d.grid;
+    });
     const resultsP = new Promise(res => host.once('results', res));
     assert.ok((await ask(host, 'startRace')).success);
 
     let seq = 0;
-    host.on('snapshot', snap => {
+    host.on('snapshot', raw => {
+      const snap = (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) ? decodeSnapshot(raw, gridIds) : raw;
+      if (!snap) return;
       // Simulate 75ms downstream delay + 3% packet drop
       if (Math.random() < 0.03) return;
       setTimeout(() => {

@@ -920,27 +920,227 @@ export function buildWorld(scene, track = getTrack(DEFAULT_MAP)) {
   );
   add(padMesh);
 
-  const boxData = (track.itemBoxes || []).map((b, slot) => ({ ...b, slot, respawnUntil: 0 }));
+  // --- Power-Up Gift Boxes (box + bow InstancedMesh), Candy Coins, Projectiles & Hazards ---
+  const boxData = (track.powerBoxes || []).map((b, slot) => ({
+    ...b, slot, respawnUntil: 0, popUntil: 0
+  }));
   const boxMesh = instanced(
-    new THREE.BoxGeometry(1.55, 1.55, 1.55),
+    new THREE.BoxGeometry(1.6, 1.6, 1.6),
     glowMat('#ffd166', 2.0),
-    boxData.map(b => ({ x: b.x, y: 1.25, z: b.z, r: b.heading }))
+    boxData.map((b, i) => ({ x: b.x, y: 1.3, z: b.z, r: b.heading, color: ['#ef4444', '#22c55e', '#f59e0b'][i % 3] }))
   );
-  add(boxMesh);
-  let itemsVisible = true;
+  const bowMesh = instanced(
+    new THREE.TorusKnotGeometry(0.45, 0.14, 24, 6),
+    glowMat('#fff7d6', 2.2),
+    boxData.map(b => ({ x: b.x, y: 2.35, z: b.z, r: b.heading }))
+  );
+  add(boxMesh, bowMesh);
+
+  const coinData = (track.coins || []).map((c, slot) => ({ ...c, slot, respawnUntil: 0 }));
+  const coinGeo = new THREE.CylinderGeometry(0.62, 0.62, 0.2, 14);
+  coinGeo.rotateX(Math.PI / 2);
+  const coinMesh = instanced(
+    coinGeo,
+    glowMat('#fbbf24', 2.3),
+    coinData.map(c => ({ x: c.x, y: 1.15, z: c.z }))
+  );
+  add(coinMesh);
+
+  let powerMode = 'normal';
   const boxObj = new THREE.Object3D();
+  const bowObj = new THREE.Object3D();
   function refreshBoxes(nowMs = performance.now()) {
-    boxMesh.visible = itemsVisible;
-    if (!itemsVisible) return;
+    const enabled = powerMode !== 'off';
+    boxMesh.visible = enabled;
+    coinMesh.visible = enabled;
+    if (!enabled) return;
+
+    const showChaos = powerMode === 'chaos';
     for (const b of boxData) {
-      const active = !(b.respawnUntil && nowMs < b.respawnUntil);
-      boxObj.position.set(b.x, 1.25 + Math.sin(nowMs * 0.003 + b.id) * 0.18, b.z);
-      boxObj.rotation.set(0.4, b.heading + nowMs * 0.0015, 0.4);
-      boxObj.scale.setScalar(active ? 1 : 0);
+      const allowed = showChaos || b.tier !== 'chaos';
+      const hidden = !allowed || (b.respawnUntil && nowMs < b.respawnUntil);
+      let s = hidden ? 0 : 1;
+      if (!hidden && b.popUntil && nowMs < b.popUntil) {
+        const p = 1 - (b.popUntil - nowMs) / 360;
+        s = Math.min(1.15, p * 1.15);
+      }
+      const bobY = 1.3 + Math.sin(nowMs * 0.003 + b.id) * 0.2;
+      const rotY = b.heading + nowMs * 0.0018;
+      boxObj.position.set(b.x, bobY, b.z);
+      boxObj.rotation.set(0.32, rotY, 0.32);
+      boxObj.scale.setScalar(s);
       boxObj.updateMatrix();
       boxMesh.setMatrixAt(b.slot, boxObj.matrix);
+
+      bowObj.position.set(b.x, bobY + 0.92 * s, b.z);
+      bowObj.rotation.set(0, rotY * 1.3, 0);
+      bowObj.scale.setScalar(s);
+      bowObj.updateMatrix();
+      bowMesh.setMatrixAt(b.slot, bowObj.matrix);
     }
     boxMesh.instanceMatrix.needsUpdate = true;
+    bowMesh.instanceMatrix.needsUpdate = true;
+
+    for (const c of coinData) {
+      const hidden = c.respawnUntil && nowMs < c.respawnUntil;
+      boxObj.position.set(c.x, 1.15 + Math.sin(nowMs * 0.004 + c.id) * 0.16, c.z);
+      boxObj.rotation.set(0, nowMs * 0.0035 + c.id, 0);
+      boxObj.scale.setScalar(hidden ? 0 : 1);
+      boxObj.updateMatrix();
+      coinMesh.setMatrixAt(c.slot, boxObj.matrix);
+    }
+    coinMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  // Dynamic Projectiles, Hazards, and Shockwave Rings container
+  const fxGroup = new THREE.Group();
+  add(fxGroup);
+  const sharedProjMats = {
+    rocket: new THREE.MeshStandardMaterial({ map: candyStripeTexture(), roughness: 0.25, emissive: '#ff3b30', emissiveIntensity: 0.65 }),
+    rocketTip: new THREE.MeshStandardMaterial({ color: '#dc2626', emissive: '#ef4444', emissiveIntensity: 1.5 }),
+    snowflake: new THREE.MeshStandardMaterial({ color: '#bae6fd', emissive: '#38bdf8', emissiveIntensity: 2.6, flatShading: true }),
+    snowball: new THREE.MeshStandardMaterial({ color: '#f8fafc', emissive: '#93c5fd', emissiveIntensity: 0.7 }),
+    cocoa: new THREE.MeshPhysicalMaterial({ color: '#451a03', roughness: 0.08, metalness: 0.1, clearcoat: 1, transparent: true, opacity: 0.88 }),
+    bomb: new THREE.MeshStandardMaterial({ color: '#1f2937', metalness: 0.75, roughness: 0.28 }),
+    bombLed: new THREE.MeshStandardMaterial({ color: '#ff2438', emissive: '#ff1730', emissiveIntensity: 3.0 })
+  };
+  const sharedProjGeos = {
+    rocketBody: new THREE.CylinderGeometry(0.45, 0.5, 2.2, 10),
+    rocketTip: new THREE.ConeGeometry(0.5, 0.9, 10),
+    snowflake: new THREE.OctahedronGeometry(1.05, 0),
+    snowball: new THREE.SphereGeometry(0.7, 10, 8),
+    cocoa: new THREE.CircleGeometry(2.5, 18),
+    bombBody: new THREE.SphereGeometry(0.85, 12, 10),
+    bombCap: new THREE.SphereGeometry(0.24, 8, 6),
+    ring: new THREE.RingGeometry(1.8, 3.0, 28)
+  };
+  sharedProjGeos.rocketBody.rotateX(Math.PI / 2);
+  sharedProjGeos.rocketTip.rotateX(Math.PI / 2);
+  sharedProjGeos.cocoa.rotateX(-Math.PI / 2);
+  sharedProjGeos.ring.rotateX(-Math.PI / 2);
+
+  const activeProj = new Map();
+  const activeHazards = new Map();
+  const activeWaves = [];
+
+  function makeProjectileMesh(typeIdx) {
+    const g = new THREE.Group();
+    if (typeIdx === 1) {
+      const body = new THREE.Mesh(sharedProjGeos.rocketBody, sharedProjMats.rocket);
+      const tip = new THREE.Mesh(sharedProjGeos.rocketTip, sharedProjMats.rocketTip);
+      tip.position.z = 1.45;
+      g.add(body, tip);
+    } else if (typeIdx === 2) {
+      g.add(new THREE.Mesh(sharedProjGeos.snowflake, sharedProjMats.snowflake));
+    } else {
+      g.add(new THREE.Mesh(sharedProjGeos.snowball, sharedProjMats.snowball));
+    }
+    return g;
+  }
+
+  function spawnProjectile(id, typeIdx, x, z, h, speed) {
+    if (activeProj.has(id)) return;
+    const mesh = makeProjectileMesh(typeIdx);
+    mesh.position.set(x, 1.05, z);
+    mesh.rotation.y = h;
+    fxGroup.add(mesh);
+    activeProj.set(id, { id, typeIdx, mesh, x, z, targetX: x, targetZ: z, h, speed, born: performance.now() });
+  }
+
+  function syncProjectiles(list) {
+    const seen = new Set();
+    for (const [id, typeIdx, x, z, h, speed] of list) {
+      seen.add(id);
+      const item = activeProj.get(id);
+      if (!item) {
+        spawnProjectile(id, typeIdx, x, z, h, speed);
+      } else {
+        item.targetX = x;
+        item.targetZ = z;
+        item.h = h;
+        item.speed = speed;
+      }
+    }
+    for (const [id, item] of activeProj) {
+      if (!seen.has(id)) {
+        fxGroup.remove(item.mesh);
+        activeProj.delete(id);
+      }
+    }
+  }
+
+  function removeProjectile(id, x, z, reason) {
+    const item = activeProj.get(id);
+    if (item) {
+      fxGroup.remove(item.mesh);
+      activeProj.delete(id);
+    }
+    if (reason === 'hit' || reason === 'wall') {
+      spawnImpact(x ?? 0, z ?? 0, 14, true);
+    }
+  }
+
+  function spawnHazard(id, kind, x, z) {
+    if (activeHazards.has(id)) return;
+    const g = new THREE.Group();
+    if (kind === 'cocoa') {
+      const p = new THREE.Mesh(sharedProjGeos.cocoa, sharedProjMats.cocoa);
+      p.position.y = 0.095;
+      g.add(p);
+    } else {
+      const b = new THREE.Mesh(sharedProjGeos.bombBody, sharedProjMats.bomb);
+      b.position.y = 0.85;
+      const led = new THREE.Mesh(sharedProjGeos.bombCap, sharedProjMats.bombLed);
+      led.position.y = 1.75;
+      g.add(b, led);
+    }
+    g.position.set(x, 0, z);
+    fxGroup.add(g);
+    activeHazards.set(id, { id, kind, mesh: g, x, z, born: performance.now(), steamAcc: 0 });
+  }
+
+  function removeHazard(id, kind, x, z) {
+    const hz = activeHazards.get(id);
+    if (hz) {
+      fxGroup.remove(hz.mesh);
+      activeHazards.delete(id);
+    }
+    if (kind === 'bomb') {
+      spawnImpact(x ?? 0, z ?? 0, 24, true);
+    }
+  }
+
+  function spawnWave(x, z, color = '#38bdf8', maxScale = 22) {
+    const m = new THREE.Mesh(
+      sharedProjGeos.ring,
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.78, side: THREE.DoubleSide, depthWrite: false })
+    );
+    m.position.set(x, 0.35, z);
+    fxGroup.add(m);
+    activeWaves.push({ mesh: m, life: 0.55, maxLife: 0.55, maxScale });
+  }
+
+  function clearPowerEntities() {
+    for (const item of activeProj.values()) fxGroup.remove(item.mesh);
+    activeProj.clear();
+    for (const hz of activeHazards.values()) fxGroup.remove(hz.mesh);
+    activeHazards.clear();
+    for (const w of activeWaves) { fxGroup.remove(w.mesh); w.mesh.material.dispose(); }
+    activeWaves.length = 0;
+  }
+
+  function spawnImpact(x, z, count = 16, withSparks = false) {
+    if (!sprayMesh.visible) return;
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 3 + Math.random() * 7;
+      emitSpray(x, 0.7, z, Math.cos(a) * sp, 2 + Math.random() * 5, Math.sin(a) * sp, 0.5);
+      if (withSparks && i % 2 === 0) {
+        const sa = Math.random() * Math.PI * 2;
+        const ssp = 5 + Math.random() * 11;
+        emitSpark(x, 0.85, z, Math.cos(sa) * ssp, 3 + Math.random() * 6, Math.sin(sa) * ssp, 0.34);
+      }
+    }
   }
 
   let weatherMode = 'auto';
@@ -988,18 +1188,47 @@ export function buildWorld(scene, track = getTrack(DEFAULT_MAP)) {
       obsData.forEach(o => { o.respawnUntil = 0; o.wobble = 0; o.scattered = 0; });
       refreshObstacles();
     },
-    setItemsEnabled(on) {
-      itemsVisible = Boolean(on);
-      boxData.forEach(b => { b.respawnUntil = 0; });
+    setPowerMode(mode = 'normal') {
+      powerMode = mode || 'normal';
+      clearPowerEntities();
+      boxData.forEach(b => { b.respawnUntil = 0; b.popUntil = 0; });
+      coinData.forEach(c => { c.respawnUntil = 0; });
       refreshBoxes();
     },
-    onBoxHit(id, respawnMs = 8000) {
+    setItemsEnabled(on) {
+      this.setPowerMode(on === false ? 'off' : (on === 'chaos' ? 'chaos' : 'normal'));
+    },
+    onBoxHit(id, respawnMs = 5000) {
       const b = boxData.find(x => x.id === id);
       if (b) {
-        b.respawnUntil = performance.now() + respawnMs;
-        spawnConfetti(b.x, b.z, 14);
+        const now = performance.now();
+        b.respawnUntil = now + respawnMs;
+        b.popUntil = now + respawnMs + 360;
+        spawnConfetti(b.x, b.z, 16);
       }
     },
+    onCoinHit(id, respawnMs = 6000) {
+      const c = coinData.find(x => x.id === id);
+      if (c) {
+        c.respawnUntil = performance.now() + respawnMs;
+        spawnConfetti(c.x, c.z, 8);
+      }
+    },
+    spawnProjectile,
+    syncProjectiles,
+    removeProjectile,
+    spawnHazard,
+    removeHazard,
+    spawnBlizzardWave(x, z) {
+      spawnWave(x, z, '#7dd3fc', 24);
+      spawnImpact(x, z, 28, false);
+    },
+    spawnTeleportBurst(x, z) {
+      spawnWave(x, z, '#f472b6', 8);
+      spawnConfetti(x, z, 24);
+    },
+    getProjectiles() { return activeProj.values(); },
+    clearPowerEntities,
     setWeather(mode = 'auto') {
       weatherMode = mode || 'auto';
       if (weatherMode === 'blizzard') {
@@ -1085,19 +1314,7 @@ export function buildWorld(scene, track = getTrack(DEFAULT_MAP)) {
       }
       skidMesh.instanceMatrix.needsUpdate = true;
     },
-    spawnImpact(x, z, count = 16, withSparks = false) {
-      if (!sprayMesh.visible) return;
-      for (let i = 0; i < count; i++) {
-        const a = Math.random() * Math.PI * 2;
-        const sp = 3 + Math.random() * 7;
-        emitSpray(x, 0.7, z, Math.cos(a) * sp, 2 + Math.random() * 5, Math.sin(a) * sp, 0.5);
-        if (withSparks && i % 2 === 0) {
-          const sa = Math.random() * Math.PI * 2;
-          const ssp = 5 + Math.random() * 11;
-          emitSpark(x, 0.85, z, Math.cos(sa) * ssp, 3 + Math.random() * 6, Math.sin(sa) * ssp, 0.34);
-        }
-      }
-    },
+    spawnImpact,
     update(dt, focus) {
       // Falling snow around camera/car with wind drift
       if (snowfall.visible) {
@@ -1174,6 +1391,50 @@ export function buildWorld(scene, track = getTrack(DEFAULT_MAP)) {
         refreshObstacles(nowMs);
       }
       refreshBoxes(performance.now());
+
+      // Animate projectiles, hazards, shockwaves and particles
+      for (const p of activeProj.values()) {
+        p.x += Math.sin(p.h) * p.speed * dt;
+        p.z += Math.cos(p.h) * p.speed * dt;
+        p.x += (p.targetX - p.x) * Math.min(1, dt * 12);
+        p.z += (p.targetZ - p.z) * Math.min(1, dt * 12);
+        p.targetX += Math.sin(p.h) * p.speed * dt;
+        p.targetZ += Math.cos(p.h) * p.speed * dt;
+        p.mesh.position.set(p.x, 1.05, p.z);
+        p.mesh.rotation.y = p.h;
+        if (p.typeIdx === 2) p.mesh.rotation.z += dt * 5;
+        if (sprayMesh.visible && Math.random() < 0.65) {
+          emitSpray(p.x, 0.95, p.z, (Math.random() - 0.5) * 2, 0.8 + Math.random(), (Math.random() - 0.5) * 2, 0.25);
+        }
+      }
+      const hzNow = performance.now();
+      for (const hz of activeHazards.values()) {
+        if (hz.kind === 'cocoa') {
+          hz.steamAcc += dt;
+          if (sprayMesh.visible && hz.steamAcc > 0.22) {
+            hz.steamAcc = 0;
+            emitSpray(hz.x + (Math.random() - 0.5) * 2, 0.25, hz.z + (Math.random() - 0.5) * 2, 0, 1.8, 0, 0.45);
+          }
+        } else if (hz.kind === 'bomb') {
+          const armed = hzNow - hz.born > 1000;
+          const blink = Math.sin(hzNow * (armed ? 0.025 : 0.008)) > 0;
+          hz.mesh.children[1].visible = blink;
+          hz.mesh.rotation.y += dt * 1.4;
+        }
+      }
+      for (let i = activeWaves.length - 1; i >= 0; i--) {
+        const w = activeWaves[i];
+        w.life -= dt;
+        if (w.life <= 0) {
+          fxGroup.remove(w.mesh);
+          w.mesh.material.dispose();
+          activeWaves.splice(i, 1);
+          continue;
+        }
+        const f = 1 - w.life / w.maxLife;
+        w.mesh.scale.setScalar(1 + f * w.maxScale);
+        w.mesh.material.opacity = (1 - f) * 0.8;
+      }
 
       // Re-centre directional shadow camera smoothly on the player's car
       const sx = Math.round(focus.x * 2) / 2;

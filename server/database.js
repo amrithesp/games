@@ -41,7 +41,7 @@ try {
       const ach = JSON.parse(row.achievements || '[]');
       return { name: row.name, xp: row.xp, level: 1 + Math.floor(row.xp / 150), races: row.races, wins: row.wins, achievements: ach };
     },
-    awardRace: (name, { won = false, podium = false, clean = false, gifts = 0 } = {}) => {
+    awardRace: (name, { won = false, podium = false, clean = false, gifts = 0, hitsLanded = 0, hitsTaken = 0 } = {}) => {
       const cur = impl.getProfile(name);
       const earned = new Set(cur.achievements);
       const added = [];
@@ -51,7 +51,9 @@ try {
       if (podium) unlock('Podium Finish');
       if (clean) unlock('No Crashes');
       if (gifts >= 2) unlock('Gift Collector');
-      const xpGain = 40 + (won ? 60 : podium ? 30 : 0) + (clean ? 25 : 0) + gifts * 10;
+      if (hitsLanded >= 3) unlock('Sharpshooter');
+      if (hitsTaken === 0 && clean) unlock('Untouchable');
+      const xpGain = 40 + (won ? 60 : podium ? 30 : 0) + (clean ? 25 : 0) + gifts * 10 + hitsLanded * 10;
       const nextXp = cur.xp + xpGain;
       const nextRaces = cur.races + 1;
       const nextWins = cur.wins + (won ? 1 : 0);
@@ -88,7 +90,7 @@ try {
       const p = profiles[k] || { name: k, xp: 0, races: 0, wins: 0, achievements: [] };
       return { ...p, level: 1 + Math.floor(p.xp / 150) };
     },
-    awardRace: (name, { won = false, podium = false, clean = false, gifts = 0 } = {}) => {
+    awardRace: (name, { won = false, podium = false, clean = false, gifts = 0, hitsLanded = 0, hitsTaken = 0 } = {}) => {
       const cur = impl.getProfile(name);
       const earned = new Set(cur.achievements);
       const added = [];
@@ -98,7 +100,9 @@ try {
       if (podium) unlock('Podium Finish');
       if (clean) unlock('No Crashes');
       if (gifts >= 2) unlock('Gift Collector');
-      const xpGain = 40 + (won ? 60 : podium ? 30 : 0) + (clean ? 25 : 0) + gifts * 10;
+      if (hitsLanded >= 3) unlock('Sharpshooter');
+      if (hitsTaken === 0 && clean) unlock('Untouchable');
+      const xpGain = 40 + (won ? 60 : podium ? 30 : 0) + (clean ? 25 : 0) + gifts * 10 + hitsLanded * 10;
       const next = { name: cur.name, xp: cur.xp + xpGain, races: cur.races + 1, wins: cur.wins + (won ? 1 : 0), achievements: [...earned] };
       profiles[cur.name] = next;
       writeFileSync(profFile, JSON.stringify(profiles));
